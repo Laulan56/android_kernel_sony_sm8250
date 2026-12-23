@@ -823,8 +823,6 @@ struct zonelist {
 extern struct page *mem_map;
 #endif
 
-struct mm_walk_args;
-
 /*
  * On NUMA machines, each NUMA node would have a pg_data_t to describe
  * it's memory layout. On UMA machines there is a single pglist_data which

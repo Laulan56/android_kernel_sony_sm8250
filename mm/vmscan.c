@@ -2876,14 +2876,20 @@ void lru_gen_del_mm(struct mm_struct *mm)
 {
 	int nid;
 #ifdef CONFIG_MEMCG
-	struct mem_cgroup *memcg = mm->lrugen.memcg;
-	struct lru_gen_mm_list *mm_list = get_mm_list(memcg);
+	struct mem_cgroup *memcg;
 #else
 	struct mem_cgroup *memcg = NULL;
-	struct lru_gen_mm_list *mm_list = get_mm_list(NULL);
 #endif
+	struct lru_gen_mm_list *mm_list;
 
 	if (list_empty(&mm->lrugen.list))
+		return;
+
+#ifdef CONFIG_MEMCG
+	memcg = mm->lrugen.memcg;
+#endif
+	mm_list = get_mm_list(memcg);
+	if (!mm_list)
 		return;
 
 	spin_lock(&mm_list->lock);
@@ -2893,7 +2899,7 @@ void lru_gen_del_mm(struct mm_struct *mm)
 			struct lru_gen_mm_state *mm_state;
 
 #ifdef CONFIG_MEMCG
-			if (!mem_cgroup_disabled() && !memcg->nodeinfo[nid])
+			if (!mem_cgroup_disabled() && (!memcg || !memcg->nodeinfo[nid]))
 				continue;
 #endif
 			mm_state = &mem_cgroup_lruvec(NODE_DATA(nid), memcg)->mm_state;
@@ -3058,6 +3064,14 @@ static bool get_next_mm(struct lru_gen_mm_walk *args, struct mm_struct **iter)
 		return false;
 
 	spin_lock(&mm_list->lock);
+
+	/*
+	 * Resync mm_state->seq if max_seq advanced while page table walks
+	 * were disabled via /sys/kernel/mm/lru_gen/enabled.
+	 */
+	if (!mm_state->iter && !mm_state->nr_walkers &&
+	    args->max_seq > mm_state->seq + 1)
+		WRITE_ONCE(mm_state->seq, args->max_seq - 1);
 
 	VM_BUG_ON(args->max_seq > mm_state->seq + 1);
 	VM_BUG_ON(*iter && args->max_seq < mm_state->seq);
@@ -3408,17 +3422,16 @@ restart:
 			if (should_clear_pmd_young()) {
 				if (!pmd_young(val))
 					continue;
-			} else if (!IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG) &&
-				   !test_bloom_filter(args->lruvec,
+			} else if (!test_bloom_filter(args->lruvec,
 						      args->max_seq - 1, pmd + i)) {
 				continue;
-			} else if (!IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
+			} else {
 				args->mm_stats[MM_NONLEAF_FOUND]++;
 			}
 		}
 
 		young = walk_pte_range(&val, addr, next, walk, &remote);
-		if (young && !IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
+		if (young && !should_clear_pmd_young()) {
 			update_bloom_filter(args->lruvec, args->max_seq, pmd + i);
 			args->mm_stats[MM_NONLEAF_ADDED]++;
 		}
@@ -3739,7 +3752,7 @@ static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
 		return true;
 	}
 
-	if (!IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
+	if (!should_clear_pmd_young()) {
 		ensure_bloom_filter(lruvec, max_seq);
 		ensure_bloom_filter(lruvec, max_seq + 1);
 	}
@@ -3887,7 +3900,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 
 #ifdef CONFIG_LRU_GEN_WALKS_MMU
 	if (young && pvmw->pmd && get_cap(LRU_GEN_MM_WALK) &&
-	    !IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG))
+	    !should_clear_pmd_young())
 		update_bloom_filter(lruvec, max_seq, pvmw->pmd);
 #endif
 
@@ -4315,20 +4328,19 @@ static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int s
 			   unsigned long *eligible)
 {
 	long nr_to_scan;
-	bool need_aging;
 	DEFINE_MAX_SEQ();
 	DEFINE_MIN_SEQ();
 
 	lru_add_drain();
 
-	need_aging = should_run_aging(lruvec, max_seq, min_seq, sc,
-				      swappiness > 0, eligible);
+	should_run_aging(lruvec, max_seq, min_seq, sc, swappiness > 0, eligible);
 	nr_to_scan = round_up(*eligible >> sc->priority, SWAP_CLUSTER_MAX);
 
-	if (!need_aging)
+	if (get_hi_wmark(max_seq, min_seq, swappiness) > MIN_NR_GENS)
 		return nr_to_scan;
 
-	if (!arch_has_hw_pte_young() || !get_cap(LRU_GEN_MM_WALK)) {
+	if (!IS_ENABLED(CONFIG_LRU_GEN_WALKS_MMU) ||
+	    !arch_has_hw_pte_young() || !get_cap(LRU_GEN_MM_WALK)) {
 		inc_max_seq(lruvec, max_seq);
 		return nr_to_scan;
 	}
@@ -4673,7 +4685,6 @@ static ssize_t show_lru_gen_enabled(struct kobject *kobj, struct kobj_attribute 
 static ssize_t store_lru_gen_enabled(struct kobject *kobj, struct kobj_attribute *attr,
 				     const char *buf, size_t len)
 {
-	int i;
 	unsigned long caps;
 
 	if (tolower(*buf) == 'n')
@@ -4683,14 +4694,11 @@ static ssize_t store_lru_gen_enabled(struct kobject *kobj, struct kobj_attribute
 	else if (kstrtoul(buf, 0, &caps) || (caps & ~LRU_GEN_CAPS_ALL))
 		return -EINVAL;
 
-	for (i = 1; i < NR_LRU_GEN_CAPS; i++) {
-		if (!(LRU_GEN_CAPS_ALL & BIT(i)))
-			continue;
-		if (caps & BIT(i))
-			WRITE_ONCE(lru_gen_caps, READ_ONCE(lru_gen_caps) | BIT(i));
-		else
-			WRITE_ONCE(lru_gen_caps, READ_ONCE(lru_gen_caps) & ~BIT(i));
-	}
+	mutex_lock(&lru_gen_state_mutex);
+	WRITE_ONCE(lru_gen_caps,
+		   (READ_ONCE(lru_gen_caps) & BIT(LRU_GEN_CORE)) |
+		   (caps & ~BIT(LRU_GEN_CORE)));
+	mutex_unlock(&lru_gen_state_mutex);
 
 	lru_gen_set_state(caps & BIT(LRU_GEN_CORE), true, false);
 
