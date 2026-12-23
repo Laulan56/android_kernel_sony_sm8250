@@ -350,12 +350,41 @@ struct lrugen {
 	bool enabled[ANON_AND_FILE];
 };
 
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
+#define NR_BLOOM_FILTERS	2
+
+enum {
+	MM_LEAF_TOTAL,		/* total leaf entries */
+	MM_LEAF_OLD,		/* old leaf entries */
+	MM_LEAF_YOUNG,		/* young leaf entries */
+	MM_NONLEAF_TOTAL,	/* total non-leaf entries */
+	MM_NONLEAF_FOUND,	/* non-leaf entries found in Bloom filters */
+	MM_NONLEAF_ADDED,	/* non-leaf entries added to Bloom filters */
+	NR_MM_STATS
+};
+
+struct lru_gen_mm_state {
+	/* set to max_seq after each round of walk */
+	unsigned long seq;
+	/* where the current iteration continues after (NULL means list head) */
+	struct list_head *iter;
+	/* to wait for the last page table walker to finish */
+	struct wait_queue_head wait;
+	/* bloom filters flip after each round of walk */
+	unsigned long *filters[NR_BLOOM_FILTERS];
+	/* the mm stats for debugging */
+	unsigned long stats[NR_HIST_GENS][NR_MM_STATS];
+	/* the number of concurrent page table walkers */
+	int nr_walkers;
+};
+#endif /* CONFIG_LRU_GEN_WALKS_MMU */
+
 void lru_gen_init_lruvec(struct lruvec *lruvec);
 void lru_gen_exit_lruvec(struct lruvec *lruvec);
 void lru_gen_set_state(bool enable, bool main, bool swap);
 void *lru_gen_eviction(struct page *page);
 void lru_gen_refault(struct page *page, void *shadow);
-void lru_gen_scan_around(struct page_vma_mapped_walk *pvmw);
+void lru_gen_look_around(struct page_vma_mapped_walk *pvmw);
 
 #else /* CONFIG_LRU_GEN */
 
@@ -380,7 +409,7 @@ static inline void lru_gen_refault(struct page *page, void *shadow)
 {
 }
 
-static inline void lru_gen_scan_around(struct page_vma_mapped_walk *pvmw)
+static inline void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 {
 }
 
@@ -396,6 +425,10 @@ struct lruvec {
 #ifdef CONFIG_LRU_GEN
 	/* unevictable pages are on LRU_UNEVICTABLE */
 	struct lrugen			evictable;
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
+	/* state of the mm_struct list walker and Bloom filters */
+	struct lru_gen_mm_state		mm_state;
+#endif
 #endif
 #ifdef CONFIG_MEMCG
 	struct pglist_data *pgdat;

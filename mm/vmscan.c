@@ -54,6 +54,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/ctype.h>
 #include <linux/debugfs.h>
+#include <linux/hash.h>
 
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
@@ -1181,7 +1182,7 @@ static unsigned long shrink_page_list(struct list_head *page_list,
 		    !(PageAnon(page) && !PageSwapBacked(page)))
 			sc->nr_scanned++;
 
-		/* in case the page was found accessed by lru_gen_scan_around() */
+		/* in case the page was found accessed by lru_gen_look_around() */
 		if (lru_gen_enabled() && !force_reclaim &&
 		    page_mapped(page) && PageReferenced(page))
 			goto keep_locked;
@@ -2548,7 +2549,14 @@ out:
 
 #ifdef CONFIG_LRU_GEN
 
-#define MAX_BATCH_SIZE	8192
+#define MIN_LRU_BATCH	BITS_PER_LONG
+#define MAX_LRU_BATCH	8192
+
+/* mnemonic codes for the mm stats in lru_gen_mm_state */
+#define MM_STAT_CODES		"toybfa"
+
+/* Bloom filter parameters: 2^15 bits = 4KB per filter, 2 hash functions */
+#define BLOOM_FILTER_SHIFT	15
 
 /******************************************************************************
  *                          shorthand helpers
@@ -2690,45 +2698,101 @@ static bool positive_ctrl_err(struct controller_pos *sp, struct controller_pos *
 }
 
 /******************************************************************************
- *                          mm_struct list
+ *                          Bloom filters
  ******************************************************************************/
 
-enum {
-	MM_SCHED_ACTIVE,	/* running processes */
-	MM_SCHED_INACTIVE,	/* sleeping processes */
-	MM_LOCK_CONTENTION,	/* lock contentions */
-	MM_VMA_INTERVAL,	/* VMAs within the range of each PUD/PMD/PTE */
-	MM_LEAF_OTHER_NODE,	/* entries not from the node under reclaim */
-	MM_LEAF_OTHER_MEMCG,	/* entries not from the memcg under reclaim */
-	MM_LEAF_OLD,		/* old entries */
-	MM_LEAF_YOUNG,		/* young entries */
-	MM_LEAF_DIRTY,		/* dirty entries */
-	MM_LEAF_HOLE,		/* non-present entries */
-	MM_NONLEAF_OLD,		/* old non-leaf PMD entries */
-	MM_NONLEAF_YOUNG,	/* young non-leaf PMD entries */
-	NR_MM_STATS
-};
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
 
-/* mnemonic codes for the stats above */
-#define MM_STAT_CODES		"aicvnmoydhlu"
+static inline int filter_gen_from_seq(unsigned long seq)
+{
+	return seq % NR_BLOOM_FILTERS;
+}
+
+static void get_item_key(void *item, int *key)
+{
+	u32 hash = hash_ptr(item, BLOOM_FILTER_SHIFT * 2);
+
+	BUILD_BUG_ON(BLOOM_FILTER_SHIFT * 2 > BITS_PER_TYPE(u32));
+
+	key[0] = hash & (BIT(BLOOM_FILTER_SHIFT) - 1);
+	key[1] = hash >> BLOOM_FILTER_SHIFT;
+}
+
+static void ensure_bloom_filter(struct lruvec *lruvec, unsigned long seq)
+{
+	unsigned long *filter;
+	int gen = filter_gen_from_seq(seq);
+	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
+
+	if (READ_ONCE(mm_state->filters[gen]))
+		return;
+
+	filter = kvzalloc_node(BITS_TO_LONGS(BIT(BLOOM_FILTER_SHIFT)) *
+			       sizeof(unsigned long), GFP_KERNEL,
+			       lruvec_pgdat(lruvec)->node_id);
+	if (!filter)
+		return;
+
+	if (cmpxchg(&mm_state->filters[gen], NULL, filter) != NULL)
+		kvfree(filter);
+}
+
+static void reset_bloom_filter(struct lruvec *lruvec, unsigned long seq)
+{
+	unsigned long *filter;
+	int gen = filter_gen_from_seq(seq);
+
+	filter = READ_ONCE(lruvec->mm_state.filters[gen]);
+	if (filter)
+		bitmap_zero(filter, BIT(BLOOM_FILTER_SHIFT));
+}
+
+static void update_bloom_filter(struct lruvec *lruvec, unsigned long seq,
+				void *item)
+{
+	int key[2];
+	unsigned long *filter;
+	int gen = filter_gen_from_seq(seq);
+
+	filter = smp_load_acquire(&lruvec->mm_state.filters[gen]);
+	if (!filter)
+		return;
+
+	get_item_key(item, key);
+
+	if (!test_bit(key[0], filter))
+		set_bit(key[0], filter);
+	if (!test_bit(key[1], filter))
+		set_bit(key[1], filter);
+}
+
+static bool test_bloom_filter(struct lruvec *lruvec, unsigned long seq,
+			      void *item)
+{
+	int key[2];
+	unsigned long *filter;
+	int gen = filter_gen_from_seq(seq);
+
+	filter = smp_load_acquire(&lruvec->mm_state.filters[gen]);
+	if (!filter)
+		return true;
+
+	get_item_key(item, key);
+
+	return test_bit(key[0], filter) && test_bit(key[1], filter);
+}
+
+#endif /* CONFIG_LRU_GEN_WALKS_MMU */
+
+/******************************************************************************
+ *                          mm_struct list
+ ******************************************************************************/
 
 struct lru_gen_mm_list {
 	/* the head of a global or per-memcg mm_struct list */
 	struct list_head head;
 	/* protects the list */
 	spinlock_t lock;
-	struct {
-		/* set to max_seq after each round of walk */
-		unsigned long cur_seq;
-		/* the next mm on the list to walk */
-		struct list_head *iter;
-		/* to wait for the last worker to finish */
-		struct wait_queue_head wait;
-		/* the number of concurrent workers */
-		int nr_workers;
-		/* stats for debugging */
-		unsigned long stats[NR_HIST_GENS][NR_MM_STATS];
-	} nodes[0];
 };
 
 #ifdef CONFIG_LRU_GEN_WALKS_MMU
@@ -2737,21 +2801,14 @@ static struct lru_gen_mm_list *global_mm_list;
 
 static struct lru_gen_mm_list *alloc_mm_list(void)
 {
-	int nid;
 	struct lru_gen_mm_list *mm_list;
 
-	mm_list = kzalloc(struct_size(mm_list, nodes, nr_node_ids), GFP_KERNEL);
+	mm_list = kzalloc(sizeof(*mm_list), GFP_KERNEL);
 	if (!mm_list)
 		return NULL;
 
 	INIT_LIST_HEAD(&mm_list->head);
 	spin_lock_init(&mm_list->lock);
-
-	for_each_node(nid) {
-		mm_list->nodes[nid].cur_seq = MIN_NR_GENS;
-		mm_list->nodes[nid].iter = &mm_list->head;
-		init_waitqueue_head(&mm_list->nodes[nid].wait);
-	}
 
 	return mm_list;
 }
@@ -2797,8 +2854,10 @@ void lru_gen_del_mm(struct mm_struct *mm)
 {
 	int nid;
 #ifdef CONFIG_MEMCG
-	struct lru_gen_mm_list *mm_list = get_mm_list(mm->lrugen.memcg);
+	struct mem_cgroup *memcg = mm->lrugen.memcg;
+	struct lru_gen_mm_list *mm_list = get_mm_list(memcg);
 #else
+	struct mem_cgroup *memcg = NULL;
 	struct lru_gen_mm_list *mm_list = get_mm_list(NULL);
 #endif
 
@@ -2808,14 +2867,22 @@ void lru_gen_del_mm(struct mm_struct *mm)
 	spin_lock(&mm_list->lock);
 
 	if (!list_empty(&mm->lrugen.list)) {
-		for_each_node(nid) {
-			if (mm_list->nodes[nid].iter != &mm->lrugen.list)
+		for_each_node_state(nid, N_MEMORY) {
+			struct lru_gen_mm_state *mm_state;
+
+#ifdef CONFIG_MEMCG
+			if (!mem_cgroup_disabled() && !memcg->nodeinfo[nid])
+				continue;
+#endif
+			mm_state = &mem_cgroup_lruvec(NODE_DATA(nid), memcg)->mm_state;
+			if (mm_state->iter != &mm->lrugen.list)
 				continue;
 
-			mm_list->nodes[nid].iter = mm_list->nodes[nid].iter->next;
-			if (mm_list->nodes[nid].iter == &mm_list->head)
-				WRITE_ONCE(mm_list->nodes[nid].cur_seq,
-					   mm_list->nodes[nid].cur_seq + 1);
+			mm_state->iter = mm_state->iter->next;
+			if (mm_state->iter == &mm_list->head) {
+				mm_state->iter = NULL;
+				WRITE_ONCE(mm_state->seq, mm_state->seq + 1);
+			}
 		}
 
 		list_del_init(&mm->lrugen.list);
@@ -2888,6 +2955,7 @@ static bool mm_has_migrated(struct mm_struct *mm, struct mem_cgroup *memcg)
 #endif
 
 struct lru_gen_mm_walk {
+	struct lruvec *lruvec;
 	struct mem_cgroup *memcg;
 	unsigned long max_seq;
 	unsigned long start_pfn;
@@ -2902,18 +2970,18 @@ struct lru_gen_mm_walk {
 	int mm_stats[NR_MM_STATS];
 };
 
-static void reset_mm_stats(struct lru_gen_mm_list *mm_list, bool last,
-			   struct lru_gen_mm_walk *args)
+static void reset_mm_stats(struct lruvec *lruvec, struct lru_gen_mm_list *mm_list,
+			   bool last, struct lru_gen_mm_walk *args)
 {
 	int i;
-	int nid = args->node_id;
 	int hist = lru_hist_from_seq(args->max_seq);
+	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
 
 	lockdep_assert_held(&mm_list->lock);
 
 	for (i = 0; i < NR_MM_STATS; i++) {
-		WRITE_ONCE(mm_list->nodes[nid].stats[hist][i],
-			   mm_list->nodes[nid].stats[hist][i] + args->mm_stats[i]);
+		WRITE_ONCE(mm_state->stats[hist][i],
+			   mm_state->stats[hist][i] + args->mm_stats[i]);
 		args->mm_stats[i] = 0;
 	}
 
@@ -2922,7 +2990,7 @@ static void reset_mm_stats(struct lru_gen_mm_list *mm_list, bool last,
 
 	hist = lru_hist_from_seq(args->max_seq + 1);
 	for (i = 0; i < NR_MM_STATS; i++)
-		WRITE_ONCE(mm_list->nodes[nid].stats[hist][i], 0);
+		WRITE_ONCE(mm_state->stats[hist][i], 0);
 }
 
 static bool should_skip_mm(struct mm_struct *mm, struct lru_gen_mm_walk *args)
@@ -2958,51 +3026,51 @@ static bool get_next_mm(struct lru_gen_mm_walk *args, struct mm_struct **iter)
 	bool last = true;
 	struct mm_struct *mm = NULL;
 	int nid = args->node_id;
+	struct lruvec *lruvec = args->lruvec;
+	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
 	struct lru_gen_mm_list *mm_list = get_mm_list(args->memcg);
 
 	if (*iter)
 		mmput_async(*iter);
-	else if (args->max_seq <= READ_ONCE(mm_list->nodes[nid].cur_seq))
+	else if (args->max_seq <= READ_ONCE(mm_state->seq))
 		return false;
 
 	spin_lock(&mm_list->lock);
 
-	VM_BUG_ON(args->max_seq > mm_list->nodes[nid].cur_seq + 1);
-	VM_BUG_ON(*iter && args->max_seq < mm_list->nodes[nid].cur_seq);
-	VM_BUG_ON(*iter && !mm_list->nodes[nid].nr_workers);
+	VM_BUG_ON(args->max_seq > mm_state->seq + 1);
+	VM_BUG_ON(*iter && args->max_seq < mm_state->seq);
+	VM_BUG_ON(*iter && !mm_state->nr_walkers);
 
-	if (args->max_seq <= mm_list->nodes[nid].cur_seq) {
+	if (args->max_seq <= mm_state->seq) {
 		last = *iter;
 		goto done;
 	}
 
-	if (mm_list->nodes[nid].iter == &mm_list->head) {
-		VM_BUG_ON(*iter || mm_list->nodes[nid].nr_workers);
-		mm_list->nodes[nid].iter = mm_list->nodes[nid].iter->next;
+	if (!mm_state->iter) {
+		VM_BUG_ON(*iter || mm_state->nr_walkers);
+		mm_state->iter = mm_list->head.next;
 	}
 
-	while (!mm && mm_list->nodes[nid].iter != &mm_list->head) {
-		mm = list_entry(mm_list->nodes[nid].iter, struct mm_struct, lrugen.list);
-		mm_list->nodes[nid].iter = mm_list->nodes[nid].iter->next;
+	while (!mm && mm_state->iter != &mm_list->head) {
+		mm = list_entry(mm_state->iter, struct mm_struct, lrugen.list);
+		mm_state->iter = mm_state->iter->next;
 		if (should_skip_mm(mm, args))
 			mm = NULL;
-
-		args->mm_stats[mm ? MM_SCHED_ACTIVE : MM_SCHED_INACTIVE]++;
 	}
 
-	if (mm_list->nodes[nid].iter == &mm_list->head)
-		WRITE_ONCE(mm_list->nodes[nid].cur_seq,
-			   mm_list->nodes[nid].cur_seq + 1);
+	if (mm_state->iter == &mm_list->head) {
+		mm_state->iter = NULL;
+		WRITE_ONCE(mm_state->seq, mm_state->seq + 1);
+	}
 done:
 	if (*iter && !mm)
-		mm_list->nodes[nid].nr_workers--;
+		mm_state->nr_walkers--;
 	if (!*iter && mm)
-		mm_list->nodes[nid].nr_workers++;
+		mm_state->nr_walkers++;
 
-	last = last && !mm_list->nodes[nid].nr_workers &&
-	       mm_list->nodes[nid].iter == &mm_list->head;
+	last = last && !mm_state->nr_walkers && !mm_state->iter;
 
-	reset_mm_stats(mm_list, last, args);
+	reset_mm_stats(lruvec, mm_list, last, args);
 
 	spin_unlock(&mm_list->lock);
 
@@ -3096,11 +3164,45 @@ static int should_skip_vma(unsigned long start, unsigned long end, struct mm_wal
  * entire PMD table and therefore avoid many zigzags. This optimizes page table
  * walks for workloads that have large numbers of tiny VMAs.
  */
+static unsigned long get_pte_pfn(pte_t pte)
+{
+	unsigned long pfn;
+
+	if (!pte_present(pte) || pte_devmap(pte) || pte_special(pte))
+		return -1UL;
+
+	pfn = pte_pfn(pte);
+	if (is_zero_pfn(pfn) || !pfn_valid(pfn))
+		return -1UL;
+
+	return pfn;
+}
+
+static struct page *get_pfn_page(unsigned long pfn, struct mem_cgroup *memcg,
+				 struct pglist_data *pgdat, bool can_swap)
+{
+	struct page *page;
+
+	if (pfn < pgdat->node_start_pfn || pfn >= pgdat_end_pfn(pgdat))
+		return NULL;
+
+	page = compound_head(pfn_to_page(pfn));
+	if (page_to_nid(page) != pgdat->node_id)
+		return NULL;
+
+	if (page_memcg_rcu(page) != memcg)
+		return NULL;
+
+	if (!can_swap && !page_is_file_cache(page))
+		return NULL;
+
+	return page;
+}
+
 static bool get_next_vma(struct mm_walk *walk, unsigned long mask, unsigned long size,
 			 unsigned long *start, unsigned long *end)
 {
 	unsigned long next = round_up(*end, size);
-	struct lru_gen_mm_walk *args = walk->private;
 
 	VM_BUG_ON(mask & size);
 	VM_BUG_ON(*start >= *end);
@@ -3125,23 +3227,23 @@ static bool get_next_vma(struct mm_walk *walk, unsigned long mask, unsigned long
 		/* rounded-up boundaries can wrap to 0 */
 		*end = next && next < walk->vma->vm_end ? next : walk->vma->vm_end;
 
-		args->mm_stats[MM_VMA_INTERVAL]++;
-
 		return true;
 	}
 
 	return false;
 }
 
-static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
-			   struct mm_walk *walk)
+static int walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
+			  struct mm_walk *walk, bool *remote)
 {
 	int i;
 	pte_t *pte;
 	spinlock_t *ptl;
 	unsigned long addr;
-	int remote = 0;
+	int total = 0;
+	int young = 0;
 	struct lru_gen_mm_walk *args = walk->private;
+	struct pglist_data *pgdat = lruvec_pgdat(args->lruvec);
 	int old_gen, new_gen = lru_gen_from_seq(args->max_seq);
 
 	VM_BUG_ON(pmd_trans_huge(*pmd) || pmd_devmap(*pmd));
@@ -3152,37 +3254,27 @@ restart:
 	i = (start >> PAGE_SHIFT) & (PTRS_PER_PTE - 1);
 	for (addr = start; addr != end; i++, addr += PAGE_SIZE) {
 		struct page *page;
-		unsigned long pfn = pte_pfn(pte[i]);
+		unsigned long pfn = get_pte_pfn(pte[i]);
 
-		if (!pte_present(pte[i]) || is_zero_pfn(pfn)) {
-			args->mm_stats[MM_LEAF_HOLE]++;
+		if (pfn == -1UL)
 			continue;
-		}
 
-		if (WARN_ON_ONCE(pte_devmap(pte[i]) || pte_special(pte[i])))
-			continue;
+		total++;
 
 		if (!pte_young(pte[i])) {
 			args->mm_stats[MM_LEAF_OLD]++;
 			continue;
 		}
 
-		VM_BUG_ON(!pfn_valid(pfn));
 		if (pfn < args->start_pfn || pfn >= args->end_pfn) {
-			args->mm_stats[MM_LEAF_OTHER_NODE]++;
-			remote++;
+			*remote = true;
 			continue;
 		}
 
-		page = compound_head(pfn_to_page(pfn));
-		if (page_to_nid(page) != args->node_id) {
-			args->mm_stats[MM_LEAF_OTHER_NODE]++;
-			remote++;
-			continue;
-		}
-
-		if (page_memcg_rcu(page) != args->memcg) {
-			args->mm_stats[MM_LEAF_OTHER_MEMCG]++;
+		page = get_pfn_page(pfn, args->memcg, pgdat, args->can_swap);
+		if (!page) {
+			if (page_to_nid(compound_head(pfn_to_page(pfn))) != args->node_id)
+				*remote = true;
 			continue;
 		}
 
@@ -3191,15 +3283,13 @@ restart:
 			continue;
 
 		if (pte_dirty(pte[i]) && !PageDirty(page) &&
-		    !(PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page))) {
+		    !(PageAnon(page) && PageSwapBacked(page) && !PageSwapCache(page)))
 			set_page_dirty(page);
-			args->mm_stats[MM_LEAF_DIRTY]++;
-		}
 
 		old_gen = page_update_gen(page, new_gen);
 		if (old_gen >= 0 && old_gen != new_gen)
 			update_batch_size(page, old_gen, new_gen, args);
-		args->mm_stats[MM_LEAF_YOUNG]++;
+		young++;
 	}
 
 	if (i < PTRS_PER_PTE && get_next_vma(walk, PMD_MASK, PAGE_SIZE, &start, &end))
@@ -3208,7 +3298,10 @@ restart:
 	arch_leave_lazy_mmu_mode();
 	pte_unmap_unlock(pte, ptl);
 
-	return IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG) && !remote;
+	args->mm_stats[MM_LEAF_TOTAL] += total;
+	args->mm_stats[MM_LEAF_YOUNG] += young;
+
+	return young;
 }
 
 static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
@@ -3220,6 +3313,7 @@ static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
 	unsigned long addr;
 	struct vm_area_struct *vma;
 	struct lru_gen_mm_walk *args = walk->private;
+	struct pglist_data *pgdat = lruvec_pgdat(args->lruvec);
 	int old_gen, new_gen = lru_gen_from_seq(args->max_seq);
 
 	VM_BUG_ON(pud_trans_huge(*pud) || pud_devmap(*pud));
@@ -3229,6 +3323,8 @@ restart:
 	vma = walk->vma;
 	i = (start >> PMD_SHIFT) & (PTRS_PER_PMD - 1);
 	for (addr = start; addr != end; i++, addr = next) {
+		int young;
+		bool remote = false;
 		pmd_t val = pmd_read_atomic(pmd + i);
 
 		/* for pmd_read_atomic() */
@@ -3236,10 +3332,8 @@ restart:
 
 		next = pmd_addr_end(addr, end);
 
-		if (!pmd_present(val)) {
-			args->mm_stats[MM_LEAF_HOLE]++;
+		if (!pmd_present(val))
 			continue;
-		}
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 		if (pmd_trans_huge(val)) {
@@ -3247,37 +3341,30 @@ restart:
 			struct page *page;
 			unsigned long pfn = pmd_pfn(val);
 
-			if (is_huge_zero_pmd(val)) {
-				args->mm_stats[MM_LEAF_HOLE]++;
+			if (is_huge_zero_pmd(val))
 				continue;
-			}
+
+			args->mm_stats[MM_LEAF_TOTAL]++;
 
 			if (!pmd_young(val)) {
 				args->mm_stats[MM_LEAF_OLD]++;
 				continue;
 			}
 
-			if (pfn < args->start_pfn || pfn >= args->end_pfn) {
-				args->mm_stats[MM_LEAF_OTHER_NODE]++;
+			if (pfn < args->start_pfn || pfn >= args->end_pfn)
 				continue;
-			}
 
 			ptl = pmd_lock(walk->mm, pmd + i);
 			if (pmd_present(pmd[i]) && pmd_trans_huge(pmd[i]) &&
 			    !is_huge_zero_pmd(pmd[i]) && !pmd_devmap(pmd[i]) &&
 			    pmd_young(pmd[i])) {
 				pfn = pmd_pfn(pmd[i]);
-				page = pfn_to_page(pfn);
-				if (pfn >= args->start_pfn && pfn < args->end_pfn &&
-				    page_to_nid(page) == args->node_id &&
-				    page_memcg_rcu(page) == args->memcg &&
-				    pmdp_test_and_clear_young(vma, addr, pmd + i)) {
+				page = get_pfn_page(pfn, args->memcg, pgdat, args->can_swap);
+				if (page && pmdp_test_and_clear_young(vma, addr, pmd + i)) {
 					if (pmd_dirty(pmd[i]) && !PageDirty(page) &&
 					    !(PageAnon(page) && PageSwapBacked(page) &&
-					      !PageSwapCache(page))) {
+					      !PageSwapCache(page)))
 						set_page_dirty(page);
-						args->mm_stats[MM_LEAF_DIRTY]++;
-					}
 
 					old_gen = page_update_gen(page, new_gen);
 					if (old_gen >= 0 && old_gen != new_gen)
@@ -3292,21 +3379,35 @@ restart:
 		(void)old_gen;
 		(void)new_gen;
 #endif
+		(void)pgdat;
+		args->mm_stats[MM_NONLEAF_TOTAL]++;
 
-#ifdef CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG
-		if (!pmd_young(val)) {
-			args->mm_stats[MM_NONLEAF_OLD]++;
-			continue;
+		if (!args->force_scan) {
+			if (IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
+				if (!pmd_young(val))
+					continue;
+			} else if (!test_bloom_filter(args->lruvec,
+						      args->max_seq - 1, pmd + i)) {
+				continue;
+			} else {
+				args->mm_stats[MM_NONLEAF_FOUND]++;
+			}
 		}
-#endif
-		if (walk_pte_range(&val, addr, next, walk)) {
+
+		young = walk_pte_range(&val, addr, next, walk, &remote);
+		if (young && !IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
+			update_bloom_filter(args->lruvec, args->max_seq, pmd + i);
+			args->mm_stats[MM_NONLEAF_ADDED]++;
+		}
+
+		if (IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG) && !remote) {
 #ifdef CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG
 			spinlock_t *ptl = pmd_lock(walk->mm, pmd + i);
 
 			if (pmd_present(pmd[i]) && !pmd_trans_huge(pmd[i]) &&
 			    pmd_young(pmd[i]) &&
 			    pmdp_test_and_clear_young(vma, addr, pmd + i))
-				args->mm_stats[MM_NONLEAF_YOUNG]++;
+				args->mm_stats[MM_NONLEAF_FOUND]++;
 			spin_unlock(ptl);
 #endif
 		}
@@ -3338,7 +3439,7 @@ restart:
 
 		walk_pmd_range(&val, addr, next, walk);
 
-		if (args->batch_size >= MAX_BATCH_SIZE) {
+		if (args->batch_size >= MAX_LRU_BATCH) {
 			end = (addr | ~PUD_MASK) + 1;
 			goto done;
 		}
@@ -3359,7 +3460,7 @@ static void walk_mm(struct lru_gen_mm_walk *args, struct mm_struct *mm)
 {
 	int err;
 	struct mem_cgroup *memcg = args->memcg;
-	struct lruvec *lruvec = mem_cgroup_lruvec(NODE_DATA(args->node_id), memcg);
+	struct lruvec *lruvec = args->lruvec;
 	struct mm_walk walk = {
 		.mm = mm,
 		.private = args,
@@ -3377,15 +3478,11 @@ static void walk_mm(struct lru_gen_mm_walk *args, struct mm_struct *mm)
 
 		rcu_read_lock();
 #ifdef CONFIG_MEMCG
-		if (memcg && atomic_read(&memcg->moving_account)) {
-			args->mm_stats[MM_LOCK_CONTENTION]++;
+		if (memcg && atomic_read(&memcg->moving_account))
 			goto contended;
-		}
 #endif
-		if (!down_read_trylock(&mm->mmap_sem)) {
-			args->mm_stats[MM_LOCK_CONTENTION]++;
+		if (!down_read_trylock(&mm->mmap_sem))
 			goto contended;
-		}
 
 		err = walk_page_range(start, end, &walk);
 
@@ -3516,7 +3613,7 @@ static bool inc_min_seq(struct lruvec *lruvec, int type)
 
 			page_inc_gen(page, lruvec, false);
 
-			if (++batch_size == MAX_BATCH_SIZE)
+			if (++batch_size == MAX_LRU_BATCH)
 				return false;
 		}
 
@@ -3576,6 +3673,9 @@ static void inc_max_seq(struct lruvec *lruvec, unsigned long max_seq)
 	for (type = 0; type < ANON_AND_FILE; type++)
 		reset_controller_pos(lruvec, gen, type);
 
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
+	reset_bloom_filter(lruvec, max_seq + 1);
+#endif
 	WRITE_ONCE(lrugen->timestamps[gen], jiffies);
 	/* make sure all preceding modifications appear first */
 	smp_store_release(&lrugen->max_seq, lrugen->max_seq + 1);
@@ -3594,8 +3694,9 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
 	int nid = pgdat->node_id;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	struct lru_gen_mm_list *mm_list = get_mm_list(memcg);
+	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
 	struct lru_gen_mm_walk walk = {
+		.lruvec = lruvec,
 		.memcg = memcg,
 		.max_seq = max_seq,
 		.start_pfn = pgdat->node_start_pfn,
@@ -3608,6 +3709,11 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 
 	VM_BUG_ON(max_seq > READ_ONCE(lrugen->max_seq));
 
+	if (!IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
+		ensure_bloom_filter(lruvec, max_seq);
+		ensure_bloom_filter(lruvec, max_seq + 1);
+	}
+
 	do {
 		last = get_next_mm(&walk, &mm);
 		if (mm)
@@ -3619,7 +3725,7 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 	if (!last) {
 		/* the foreground aging prefers not to wait */
 		if (!current_is_kswapd() && sc->priority < DEF_PRIORITY - 2)
-			wait_event_killable(mm_list->nodes[nid].wait,
+			wait_event_killable(mm_state->wait,
 					    max_seq < READ_ONCE(lrugen->max_seq));
 
 		return max_seq < READ_ONCE(lrugen->max_seq);
@@ -3629,8 +3735,8 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 
 	inc_max_seq(lruvec, max_seq);
 	/* either we see any waiters or they will see updated max_seq */
-	if (wq_has_sleeper(&mm_list->nodes[nid].wait))
-		wake_up_all(&mm_list->nodes[nid].wait);
+	if (wq_has_sleeper(&mm_state->wait))
+		wake_up_all(&mm_state->wait);
 
 	wakeup_flusher_threads(WB_REASON_VMSCAN);
 
@@ -3650,63 +3756,77 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 
 #endif /* CONFIG_LRU_GEN_WALKS_MMU */
 
-void lru_gen_scan_around(struct page_vma_mapped_walk *pvmw)
+/*
+ * Check adjacent PTEs around pvmw->address to exploit spatial locality in rmap
+ * and feed hot non-leaf PMD entries into the Bloom filter for the next walk.
+ */
+void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 {
 	int i;
 	pte_t *pte;
+	int young = 0;
 	int old_gen, new_gen;
+	unsigned long max_seq;
 	unsigned long start;
 	unsigned long end;
 	unsigned long addr;
+	bool can_swap;
 	struct lruvec *lruvec;
 	struct mem_cgroup *memcg;
+	struct vm_area_struct *vma = pvmw->vma;
 	struct pglist_data *pgdat = page_pgdat(pvmw->page);
-	unsigned long bitmap[BITS_TO_LONGS(SWAP_CLUSTER_MAX * 2)] = {};
+	DECLARE_BITMAP(bitmap, MIN_LRU_BATCH) = {};
 
 	lockdep_assert_held(pvmw->ptl);
 	VM_BUG_ON_PAGE(PageTail(pvmw->page), pvmw->page);
 
-	start = max(pvmw->address & PMD_MASK, pvmw->vma->vm_start);
-	end = pmd_addr_end(pvmw->address, pvmw->vma->vm_end);
+	if (!pvmw->pte)
+		return;
 
-	if (end - start > SWAP_CLUSTER_MAX * 2 * PAGE_SIZE) {
-		if (pvmw->address - start < SWAP_CLUSTER_MAX * PAGE_SIZE)
-			end = start + SWAP_CLUSTER_MAX * 2 * PAGE_SIZE;
-		else if (end - pvmw->address < SWAP_CLUSTER_MAX * PAGE_SIZE)
-			start = end - SWAP_CLUSTER_MAX * 2 * PAGE_SIZE;
+	if (is_vm_hugetlb_page(vma) || (vma->vm_flags & (VM_LOCKED | VM_SPECIAL)))
+		return;
+
+	start = max(pvmw->address & PMD_MASK, vma->vm_start);
+	end = pmd_addr_end(pvmw->address, vma->vm_end);
+
+	if (end - start > MIN_LRU_BATCH * PAGE_SIZE) {
+		if (pvmw->address - start < (MIN_LRU_BATCH / 2) * PAGE_SIZE)
+			end = start + MIN_LRU_BATCH * PAGE_SIZE;
+		else if (end - pvmw->address < (MIN_LRU_BATCH / 2) * PAGE_SIZE)
+			start = end - MIN_LRU_BATCH * PAGE_SIZE;
 		else {
-			start = pvmw->address - SWAP_CLUSTER_MAX * PAGE_SIZE;
-			end = pvmw->address + SWAP_CLUSTER_MAX * PAGE_SIZE;
+			start = pvmw->address - (MIN_LRU_BATCH / 2) * PAGE_SIZE;
+			end = pvmw->address + (MIN_LRU_BATCH / 2) * PAGE_SIZE;
 		}
 	}
 
 	pte = pvmw->pte - (pvmw->address - start) / PAGE_SIZE;
+	can_swap = !page_is_file_cache(pvmw->page);
 
 	arch_enter_lazy_mmu_mode();
 
 	memcg = lock_page_memcg(pvmw->page);
-	if (WARN_ON_ONCE(!mem_cgroup_disabled() && !memcg))
+	if (!mem_cgroup_disabled() && !memcg)
 		goto out;
 
 	spin_lock_irq(&pgdat->lru_lock);
 
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
-	new_gen = lru_gen_from_seq(lruvec->evictable.max_seq);
+	max_seq = lruvec->evictable.max_seq;
+	new_gen = lru_gen_from_seq(max_seq);
 
 	for (i = 0, addr = start; addr != end; i++, addr += PAGE_SIZE) {
 		struct page *page;
-		unsigned long pfn = pte_pfn(pte[i]);
-
-		if (!pte_present(pte[i]) || is_zero_pfn(pfn))
-			continue;
-
-		if (WARN_ON_ONCE(pte_devmap(pte[i]) || pte_special(pte[i])))
-			continue;
+		unsigned long pfn;
 
 		if (!pte_young(pte[i]))
 			continue;
 
-		VM_BUG_ON(!pfn_valid(pfn));
+		pfn = pte_devmap(pte[i]) || pte_special(pte[i]) ||
+		      !pte_present(pte[i]) ? -1UL : pte_pfn(pte[i]);
+		if (pfn == -1UL || is_zero_pfn(pfn) || !pfn_valid(pfn))
+			continue;
+
 		if (pfn < pgdat->node_start_pfn || pfn >= pgdat_end_pfn(pgdat))
 			continue;
 
@@ -3717,8 +3837,11 @@ void lru_gen_scan_around(struct page_vma_mapped_walk *pvmw)
 		if (page_memcg_rcu(page) != memcg)
 			continue;
 
-		VM_BUG_ON(addr < pvmw->vma->vm_start || addr >= pvmw->vma->vm_end);
-		if (!ptep_test_and_clear_young(pvmw->vma, addr, pte + i))
+		if (!can_swap && !page_is_file_cache(page))
+			continue;
+
+		VM_BUG_ON(addr < vma->vm_start || addr >= vma->vm_end);
+		if (!ptep_test_and_clear_young(vma, addr, pte + i))
 			continue;
 
 		if (pte_dirty(pte[i]) && !PageDirty(page) &&
@@ -3728,14 +3851,20 @@ void lru_gen_scan_around(struct page_vma_mapped_walk *pvmw)
 		old_gen = page_update_gen(page, new_gen);
 		if (old_gen >= 0 && old_gen != new_gen)
 			lru_gen_update_size(page, lruvec, old_gen, new_gen);
+		young++;
 	}
+
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
+	if (young && pvmw->pmd && !IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG))
+		update_bloom_filter(lruvec, max_seq, pvmw->pmd);
+#endif
 
 	spin_unlock_irq(&pgdat->lru_lock);
 	unlock_page_memcg(pvmw->page);
 out:
 	arch_leave_lazy_mmu_mode();
 
-	for_each_set_bit(i, bitmap, SWAP_CLUSTER_MAX * 2)
+	for_each_set_bit(i, bitmap, MIN_LRU_BATCH)
 		set_page_dirty(pte_page(pte[i]));
 }
 
@@ -3878,7 +4007,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc, long *nr_t
 			}
 
 			if (scanned >= *nr_to_scan || isolated >= SWAP_CLUSTER_MAX ||
-			    ++batch_size == MAX_BATCH_SIZE)
+			    ++batch_size == MAX_LRU_BATCH)
 				break;
 		}
 
@@ -3886,7 +4015,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc, long *nr_t
 		__count_zid_vm_events(PGSCAN_SKIP, zone, skipped);
 
 		if (scanned >= *nr_to_scan || isolated >= SWAP_CLUSTER_MAX ||
-		    batch_size == MAX_BATCH_SIZE)
+		    batch_size == MAX_LRU_BATCH)
 			break;
 	}
 
@@ -3909,7 +4038,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc, long *nr_t
 	 * may_unmap and may_writepage. The following check makes sure we won't
 	 * be stuck if we aren't making enough progress.
 	 */
-	return batch_size == MAX_BATCH_SIZE && sorted >= SWAP_CLUSTER_MAX ? 0 : -ENOENT;
+	return batch_size == MAX_LRU_BATCH && sorted >= SWAP_CLUSTER_MAX ? 0 : -ENOENT;
 }
 
 static int get_tier_to_isolate(struct lruvec *lruvec, int type)
@@ -4290,7 +4419,7 @@ static bool fill_lru_gen_lists(struct lruvec *lruvec)
 			success = lru_gen_addition(page, lruvec, true);
 			VM_BUG_ON(!success);
 
-			if (++batch_size == MAX_BATCH_SIZE)
+			if (++batch_size == MAX_LRU_BATCH)
 				return false;
 		}
 	}
@@ -4325,7 +4454,7 @@ static bool drain_lru_gen_lists(struct lruvec *lruvec)
 			VM_BUG_ON(!success);
 			add_page_to_lru_list(page, lruvec);
 
-			if (++batch_size == MAX_BATCH_SIZE)
+			if (++batch_size == MAX_LRU_BATCH)
 				return false;
 		}
 	}
@@ -4552,9 +4681,7 @@ static void lru_gen_seq_show_full(struct seq_file *m, struct lruvec *lruvec,
 	struct lrugen *lrugen = &lruvec->evictable;
 #ifdef CONFIG_LRU_GEN_WALKS_MMU
 	int i;
-	int nid = lruvec_pgdat(lruvec)->node_id;
-	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
-	struct lru_gen_mm_list *mm_list = get_mm_list(memcg);
+	struct lru_gen_mm_state *mm_state = &lruvec->mm_state;
 #endif
 
 	for (tier = 0; tier < MAX_NR_TIERS; tier++) {
@@ -4584,10 +4711,10 @@ static void lru_gen_seq_show_full(struct seq_file *m, struct lruvec *lruvec,
 	seq_puts(m, "                      ");
 	for (i = 0; i < NR_MM_STATS; i++) {
 		if (seq == max_seq && NR_HIST_GENS == 1)
-			seq_printf(m, " %10lu%c", READ_ONCE(mm_list->nodes[nid].stats[hist][i]),
+			seq_printf(m, " %10lu%c", READ_ONCE(mm_state->stats[hist][i]),
 				   toupper(MM_STAT_CODES[i]));
 		else if (seq != max_seq && NR_HIST_GENS > 1)
-			seq_printf(m, " %10lu%c", READ_ONCE(mm_list->nodes[nid].stats[hist][i]),
+			seq_printf(m, " %10lu%c", READ_ONCE(mm_state->stats[hist][i]),
 				   MM_STAT_CODES[i]);
 		else
 			seq_puts(m, "          0 ");
@@ -4837,7 +4964,9 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
 	int gen, type, zone;
 	struct lrugen *lrugen = &lruvec->evictable;
 
-	lrugen->max_seq = MIN_NR_GENS + 1;
+	lrugen->max_seq = MIN_NR_GENS;
+	lrugen->min_seq[0] = 0;
+	lrugen->min_seq[1] = 0;
 	lrugen->enabled[0] = lru_gen_enabled() && lru_gen_nr_swapfiles;
 	lrugen->enabled[1] = lru_gen_enabled();
 
@@ -4846,17 +4975,35 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
 
 	for_each_gen_type_zone(gen, type, zone)
 		INIT_LIST_HEAD(&lrugen->lists[gen][type][zone]);
+
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
+	lruvec->mm_state.seq = MIN_NR_GENS - 1;
+	lruvec->mm_state.iter = NULL;
+	init_waitqueue_head(&lruvec->mm_state.wait);
+	lruvec->mm_state.nr_walkers = 0;
+	memset(lruvec->mm_state.filters, 0, sizeof(lruvec->mm_state.filters));
+#endif
 }
 
 void lru_gen_exit_lruvec(struct lruvec *lruvec)
 {
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
+	int i;
+
+	for (i = 0; i < NR_BLOOM_FILTERS; i++) {
+		kvfree(lruvec->mm_state.filters[i]);
+		lruvec->mm_state.filters[i] = NULL;
+	}
+#endif
 }
 
 static int __init init_lru_gen(void)
 {
 	BUILD_BUG_ON(MIN_NR_GENS + 1 >= MAX_NR_GENS);
 	BUILD_BUG_ON(BIT(LRU_GEN_WIDTH) <= MAX_NR_GENS);
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
 	BUILD_BUG_ON(sizeof(MM_STAT_CODES) != NR_MM_STATS + 1);
+#endif
 
 	VM_BUG_ON(PMD_SIZE / PAGE_SIZE != PTRS_PER_PTE);
 	VM_BUG_ON(PUD_SIZE / PMD_SIZE != PTRS_PER_PMD);

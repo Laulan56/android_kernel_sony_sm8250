@@ -773,9 +773,9 @@ static bool page_referenced_one(struct page *page, struct vm_area_struct *vma,
 		}
 
 		if (pvmw.pte) {
-			/* the multigenerational lru exploits the spatial locality */
+			/* the multi-gen lru exploits the spatial locality */
 			if (lru_gen_enabled() && pte_young(*pvmw.pte)) {
-				lru_gen_scan_around(&pvmw);
+				lru_gen_look_around(&pvmw);
 				referenced++;
 			}
 			if (ptep_clear_flush_young_notify(vma, address,
