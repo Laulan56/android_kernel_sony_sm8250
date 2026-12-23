@@ -870,7 +870,7 @@ typedef struct pglist_data {
 	unsigned long		flags;
 
 #ifdef CONFIG_LRU_GEN
-	struct mm_walk_args	*mm_walk_args;
+	struct mm_walk_args	*mm_walk_args[MAX_KSWAPD_THREADS];
 #endif
 	ZONE_PADDING(_pad2_)
 

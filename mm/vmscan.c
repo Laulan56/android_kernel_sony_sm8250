@@ -4232,12 +4232,13 @@ static int lru_gen_spread = MIN_NR_GENS;
 
 static void try_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc)
 {
-	int gen, type, zone;
+	int gen, type, zone, hid;
 	long old_and_young[2] = {};
 	int spread = READ_ONCE(lru_gen_spread);
 	int swappiness = get_swappiness(lruvec);
 	struct lrugen *lrugen = &lruvec->evictable;
 	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+	struct mm_walk_args *args = NULL;
 	DEFINE_MAX_SEQ();
 	DEFINE_MIN_SEQ();
 
@@ -4263,7 +4264,14 @@ static void try_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc)
 	    get_lo_wmark(max_seq, min_seq, swappiness) > max(spread, MIN_NR_GENS))
 		return;
 
-	walk_mm_list(lruvec, max_seq, sc, swappiness, pgdat->mm_walk_args);
+	for (hid = 0; hid < MAX_KSWAPD_THREADS; hid++) {
+		if (READ_ONCE(pgdat->kswapd[hid]) == current) {
+			args = pgdat->mm_walk_args[hid];
+			break;
+		}
+	}
+
+	walk_mm_list(lruvec, max_seq, sc, swappiness, args);
 }
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
@@ -4491,19 +4499,20 @@ static int __meminit __maybe_unused lru_gen_online_mem(struct notifier_block *se
 	return NOTIFY_DONE;
 }
 
-static void lru_gen_start_kswapd(int nid)
+static void lru_gen_start_kswapd(int nid, int hid)
 {
 	struct pglist_data *pgdat = NODE_DATA(nid);
 
-	pgdat->mm_walk_args = kvzalloc_node(size_of_mm_walk_args(), GFP_KERNEL, nid);
-	WARN_ON_ONCE(!pgdat->mm_walk_args);
+	pgdat->mm_walk_args[hid] = kvzalloc_node(size_of_mm_walk_args(), GFP_KERNEL, nid);
+	WARN_ON_ONCE(!pgdat->mm_walk_args[hid]);
 }
 
-static void lru_gen_stop_kswapd(int nid)
+static void lru_gen_stop_kswapd(int nid, int hid)
 {
 	struct pglist_data *pgdat = NODE_DATA(nid);
 
-	kvfree(pgdat->mm_walk_args);
+	kvfree(pgdat->mm_walk_args[hid]);
+	pgdat->mm_walk_args[hid] = NULL;
 }
 
 /******************************************************************************
@@ -4966,11 +4975,11 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
 }
 
-static void lru_gen_start_kswapd(int nid)
+static void lru_gen_start_kswapd(int nid, int hid)
 {
 }
 
-static void lru_gen_stop_kswapd(int nid)
+static void lru_gen_stop_kswapd(int nid, int hid)
 {
 }
 
@@ -6584,18 +6593,21 @@ static void update_kswapd_threads_node(int nid)
 			if (pgdat->kswapd[hid]) {
 				kthread_stop(pgdat->kswapd[hid]);
 				pgdat->kswapd[hid] = NULL;
+				lru_gen_stop_kswapd(nid, hid);
 			}
 		}
 	} else {
 		increase = kswapd_threads - nr_threads;
 		start_idx = last_idx + 1;
 		for (hid = start_idx; hid < (start_idx + increase); hid++) {
+			lru_gen_start_kswapd(nid, hid);
 			pgdat->kswapd[hid] = kthread_run(kswapd, pgdat,
 						"kswapd%d:%d", nid, hid);
 			if (IS_ERR(pgdat->kswapd[hid])) {
 				pr_err("Failed to start kswapd%d on node %d\n",
 					hid, nid);
 				pgdat->kswapd[hid] = NULL;
+				lru_gen_stop_kswapd(nid, hid);
 				/*
 				 * We are out of resources. Do not start any
 				 * more threads.
@@ -6641,10 +6653,9 @@ int kswapd_run(int nid)
 	if (pgdat->kswapd[0])
 		return 0;
 
-	lru_gen_start_kswapd(nid);
-
 	nr_threads = kswapd_threads;
 	for (hid = 0; hid < nr_threads; hid++) {
+		lru_gen_start_kswapd(nid, hid);
 		pgdat->kswapd[hid] = kthread_run(kswapd, pgdat, "kswapd%d:%d",
 							nid, hid);
 		if (IS_ERR(pgdat->kswapd[hid])) {
@@ -6654,6 +6665,7 @@ int kswapd_run(int nid)
 				hid, nid);
 			ret = PTR_ERR(pgdat->kswapd[hid]);
 			pgdat->kswapd[hid] = NULL;
+			lru_gen_stop_kswapd(nid, hid);
 		}
 	}
 	kswapd_threads_current = nr_threads;
@@ -6675,9 +6687,9 @@ void kswapd_stop(int nid)
 		if (kswapd) {
 			kthread_stop(kswapd);
 			NODE_DATA(nid)->kswapd[hid] = NULL;
+			lru_gen_stop_kswapd(nid, hid);
 		}
 	}
-	lru_gen_stop_kswapd(nid);
 }
 
 static int __init kswapd_init(void)
