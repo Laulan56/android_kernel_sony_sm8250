@@ -206,23 +206,24 @@ static unsigned long unpack_shadow(void *shadow, int *memcg_id, struct pglist_da
 
 #ifdef CONFIG_LRU_GEN
 
-#if LRU_GEN_SHIFT + LRU_USAGE_SHIFT >= EVICTION_SHIFT
+#if LRU_GEN_SHIFT + LRU_REFS_SHIFT >= EVICTION_SHIFT
 #error "Please try smaller NODES_SHIFT, NR_LRU_GENS and TIERS_PER_GEN configurations"
 #endif
 
-static void page_set_usage(struct page *page, int usage)
+static void page_set_refs(struct page *page, int refs)
 {
 	unsigned long old_flags, new_flags;
 
-	VM_BUG_ON(usage > BIT(LRU_USAGE_WIDTH));
+	VM_BUG_ON(refs > BIT(LRU_REFS_WIDTH));
 
-	if (!usage)
+	if (!refs)
 		return;
 
 	do {
 		old_flags = READ_ONCE(page->flags);
-		new_flags = (old_flags & ~LRU_USAGE_MASK) | LRU_TIER_FLAGS |
-			    ((usage - 1UL) << LRU_USAGE_PGOFF);
+		new_flags = (old_flags & ~LRU_REFS_MASK) |
+			    BIT(PG_referenced) | BIT(PG_workingset) |
+			    ((refs - 1UL) << LRU_REFS_PGOFF);
 	} while (new_flags != old_flags &&
 		 cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 }
@@ -236,7 +237,7 @@ void *lru_gen_eviction(struct page *page)
 	struct lruvec *lruvec;
 	struct lrugen *lrugen;
 	int type = page_is_file_cache(page);
-	int usage = page_tier_usage(page);
+	int refs = page_lru_refs(page);
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 
@@ -246,10 +247,10 @@ void *lru_gen_eviction(struct page *page)
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	lrugen = &lruvec->evictable;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	token = (min_seq << LRU_USAGE_SHIFT) | usage;
+	token = (min_seq << LRU_REFS_SHIFT) | refs;
 
-	hist = hist_from_seq_or_gen(min_seq);
-	tier = lru_tier_from_usage(usage);
+	hist = lru_hist_from_seq(min_seq);
+	tier = lru_tier_from_refs(refs);
 	atomic_long_add(hpage_nr_pages(page), &lrugen->evicted[hist][type][tier]);
 
 	return pack_shadow(mem_cgroup_id(memcg), pgdat, token);
@@ -258,7 +259,7 @@ void *lru_gen_eviction(struct page *page)
 /* Account a refaulted page based on the token stored in its shadow entry. */
 void lru_gen_refault(struct page *page, void *shadow)
 {
-	int hist, tier, usage;
+	int hist, tier, refs;
 	int memcg_id;
 	unsigned long token;
 	unsigned long min_seq;
@@ -277,19 +278,19 @@ void lru_gen_refault(struct page *page, void *shadow)
 	if (!mem_cgroup_disabled() && !memcg)
 		goto unlock;
 
-	usage = token & (BIT(LRU_USAGE_SHIFT) - 1);
-	token >>= LRU_USAGE_SHIFT;
+	refs = token & (BIT(LRU_REFS_SHIFT) - 1);
+	token >>= LRU_REFS_SHIFT;
 
 	lruvec = mem_cgroup_lruvec(pgdat, memcg);
 	lrugen = &lruvec->evictable;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	if (token != (min_seq & (EVICTION_MASK >> LRU_USAGE_SHIFT)))
+	if (token != (min_seq & (EVICTION_MASK >> LRU_REFS_SHIFT)))
 		goto unlock;
 
-	page_set_usage(page, usage);
+	page_set_refs(page, refs);
 
-	hist = hist_from_seq_or_gen(min_seq);
-	tier = lru_tier_from_usage(usage);
+	hist = lru_hist_from_seq(min_seq);
+	tier = lru_tier_from_refs(refs);
 	atomic_long_add(hpage_nr_pages(page), &lrugen->refaulted[hist][type][tier]);
 	inc_lruvec_state(lruvec, WORKINGSET_REFAULT);
 	if (tier)

@@ -104,16 +104,18 @@ static inline int lru_gen_from_seq(unsigned long seq)
 	return seq % MAX_NR_GENS;
 }
 
-/* Convert the level of usage to a tier. See the comment on MAX_NR_TIERS. */
-static inline int lru_tier_from_usage(int usage)
+/* Convert the level of refs to a tier. See the comment on MAX_NR_TIERS. */
+static inline int lru_tier_from_refs(int refs)
 {
-	return order_base_2(usage + 1);
+	VM_WARN_ON_ONCE(refs > BIT(LRU_REFS_WIDTH));
+
+	return order_base_2(refs + 1);
 }
 
 /* Return a proper index regardless whether we keep a full history of stats. */
-static inline int hist_from_seq_or_gen(int seq_or_gen)
+static inline int lru_hist_from_seq(unsigned long seq)
 {
-	return seq_or_gen % NR_STAT_GENS;
+	return seq % NR_HIST_GENS;
 }
 
 /* The youngest and the second youngest generations are counted as active. */
@@ -212,7 +214,7 @@ static inline bool lru_gen_addition(struct page *page, struct lruvec *lruvec, bo
 			    ((gen + 1UL) << LRU_GEN_PGOFF);
 		/* see the comment in evict_pages() */
 		if (!(old_flags & BIT(PG_referenced)))
-			new_flags &= ~(LRU_USAGE_MASK | LRU_TIER_FLAGS);
+			new_flags &= ~LRU_REFS_FLAGS;
 	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 
 	lru_gen_update_size(page, lruvec, -1, gen);
@@ -252,19 +254,19 @@ static inline bool lru_gen_deletion(struct page *page, struct lruvec *lruvec)
 	return true;
 }
 
-/* Return the level of usage of a page. See the comment on MAX_NR_TIERS. */
-static inline int page_tier_usage(struct page *page)
+/* Return the level of refs of a page. See the comment on MAX_NR_TIERS. */
+static inline int page_lru_refs(struct page *page)
 {
 	unsigned long flags = READ_ONCE(page->flags);
 
 	return flags & BIT(PG_workingset) ?
-	       ((flags & LRU_USAGE_MASK) >> LRU_USAGE_PGOFF) + 1 : 0;
+	       ((flags & LRU_REFS_MASK) >> LRU_REFS_PGOFF) + 1 : 0;
 }
 
-/* Increment the usage counter after a page is accessed via file descriptors. */
-static inline void page_inc_usage(struct page *page)
+/* Increment the refs counter after a page is accessed via file descriptors. */
+static inline void page_inc_refs(struct page *page)
 {
-	unsigned long usage;
+	unsigned long refs;
 	unsigned long old_flags, new_flags;
 
 	do {
@@ -275,9 +277,9 @@ static inline void page_inc_usage(struct page *page)
 			continue;
 		}
 
-		usage = (old_flags & LRU_USAGE_MASK) + BIT(LRU_USAGE_PGOFF);
+		refs = (old_flags & LRU_REFS_MASK) + BIT(LRU_REFS_PGOFF);
 
-		new_flags = (old_flags & ~LRU_USAGE_MASK) | min(usage, LRU_USAGE_MASK);
+		new_flags = (old_flags & ~LRU_REFS_MASK) | min(refs, LRU_REFS_MASK);
 	} while (new_flags != old_flags &&
 		 cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 }
@@ -299,7 +301,7 @@ static inline bool lru_gen_deletion(struct page *page, struct lruvec *lruvec)
 	return false;
 }
 
-static inline void page_inc_usage(struct page *page)
+static inline void page_inc_refs(struct page *page)
 {
 }
 

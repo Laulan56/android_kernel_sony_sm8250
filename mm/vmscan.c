@@ -2548,14 +2548,6 @@ out:
 
 #ifdef CONFIG_LRU_GEN
 
-/*
- * After pages are faulted in, the aging must scan them twice before the
- * eviction can consider them. The first scan clears the accessed bit set during
- * initial faults. And the second scan makes sure they haven't been used since
- * the first scan.
- */
-#define MIN_NR_GENS	2
-
 #define MAX_BATCH_SIZE	8192
 
 /******************************************************************************
@@ -2640,7 +2632,7 @@ static void read_controller_pos(struct controller_pos *pos, struct lruvec *lruve
 				int type, int tier, int gain)
 {
 	struct lrugen *lrugen = &lruvec->evictable;
-	int hist = hist_from_seq_or_gen(lrugen->min_seq[type]);
+	int hist = lru_hist_from_seq(lrugen->min_seq[type]);
 
 	pos->refaulted = lrugen->avg_refaulted[type][tier] +
 			 atomic_long_read(&lrugen->refaulted[hist][type][tier]);
@@ -2654,11 +2646,11 @@ static void read_controller_pos(struct controller_pos *pos, struct lruvec *lruve
 static void reset_controller_pos(struct lruvec *lruvec, int gen, int type)
 {
 	int tier;
-	int hist = hist_from_seq_or_gen(gen);
+	int hist = lru_hist_from_seq(gen);
 	struct lrugen *lrugen = &lruvec->evictable;
 	bool carryover = gen == lru_gen_from_seq(lrugen->min_seq[type]);
 
-	if (!carryover && NR_STAT_GENS == 1)
+	if (!carryover && NR_HIST_GENS == 1)
 		return;
 
 	for (tier = 0; tier < MAX_NR_TIERS; tier++) {
@@ -2675,7 +2667,7 @@ static void reset_controller_pos(struct lruvec *lruvec, int gen, int type)
 				sum += lrugen->activated[hist][type][tier - 1];
 			WRITE_ONCE(lrugen->avg_total[type][tier], sum / 2);
 
-			if (NR_STAT_GENS > 1)
+			if (NR_HIST_GENS > 1)
 				continue;
 		}
 
@@ -2735,7 +2727,7 @@ struct lru_gen_mm_list {
 		/* the number of concurrent workers */
 		int nr_workers;
 		/* stats for debugging */
-		unsigned long stats[NR_STAT_GENS][NR_MM_STATS];
+		unsigned long stats[NR_HIST_GENS][NR_MM_STATS];
 	} nodes[0];
 };
 
@@ -2911,7 +2903,7 @@ static void reset_mm_stats(struct lru_gen_mm_list *mm_list, bool last,
 {
 	int i;
 	int nid = args->node_id;
-	int hist = hist_from_seq_or_gen(args->max_seq);
+	int hist = lru_hist_from_seq(args->max_seq);
 
 	lockdep_assert_held(&mm_list->lock);
 
@@ -2921,10 +2913,10 @@ static void reset_mm_stats(struct lru_gen_mm_list *mm_list, bool last,
 		args->mm_stats[i] = 0;
 	}
 
-	if (!last || NR_STAT_GENS == 1)
+	if (!last || NR_HIST_GENS == 1)
 		return;
 
-	hist = hist_from_seq_or_gen(args->max_seq + 1);
+	hist = lru_hist_from_seq(args->max_seq + 1);
 	for (i = 0; i < NR_MM_STATS; i++)
 		WRITE_ONCE(mm_list->nodes[nid].stats[hist][i], 0);
 }
@@ -3082,7 +3074,7 @@ static int page_update_gen(struct page *page, int new_gen)
 			continue;
 		}
 
-		new_flags = (old_flags & ~(LRU_GEN_MASK | LRU_USAGE_MASK | LRU_TIER_FLAGS)) |
+		new_flags = (old_flags & ~(LRU_GEN_MASK | LRU_REFS_FLAGS)) |
 			    ((new_gen + 1UL) << LRU_GEN_PGOFF);
 	} while (new_flags != old_flags &&
 		 cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
@@ -3515,7 +3507,7 @@ static void page_inc_gen(struct page *page, struct lruvec *lruvec, bool front)
 
 		new_gen = (old_gen + 1) % MAX_NR_GENS;
 
-		new_flags = (old_flags & ~(LRU_GEN_MASK | LRU_USAGE_MASK | LRU_TIER_FLAGS)) |
+		new_flags = (old_flags & ~(LRU_GEN_MASK | LRU_REFS_FLAGS)) |
 			    ((new_gen + 1UL) << LRU_GEN_PGOFF);
 		/* mark the page for reclaim if it's pending writeback */
 		if (front)
@@ -3826,7 +3818,7 @@ static bool sort_page(struct page *page, struct lruvec *lruvec, int tier_to_isol
 	int gen = page_lru_gen(page);
 	int type = page_is_file_cache(page);
 	int zone = page_zonenum(page);
-	int tier = lru_tier_from_usage(page_tier_usage(page));
+	int tier = lru_tier_from_refs(page_lru_refs(page));
 	struct lrugen *lrugen = &lruvec->evictable;
 
 	VM_BUG_ON_PAGE(gen == -1, page);
@@ -3849,7 +3841,7 @@ static bool sort_page(struct page *page, struct lruvec *lruvec, int tier_to_isol
 
 	/* activate this page if its tier has a higher refault rate */
 	if (tier_to_isolate < tier) {
-		int hist = hist_from_seq_or_gen(gen);
+		int hist = lru_hist_from_seq(gen);
 
 		page_inc_gen(page, lruvec, false);
 		WRITE_ONCE(lrugen->activated[hist][type][tier - 1],
@@ -4261,7 +4253,7 @@ static void try_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc)
 
 	/* try to spread pages out across spread+1 generations */
 	if (old_and_young[0] >= old_and_young[1] * spread &&
-	    get_lo_wmark(max_seq, min_seq, swappiness) > max(spread, MIN_NR_GENS))
+	    get_lo_wmark(max_seq, min_seq, swappiness) > max(spread, (int)MIN_NR_GENS))
 		return;
 
 	for (hid = 0; hid < MAX_KSWAPD_THREADS; hid++) {
@@ -4636,7 +4628,7 @@ static void lru_gen_seq_show_full(struct seq_file *m, struct lruvec *lruvec,
 {
 	int i;
 	int type, tier;
-	int hist = hist_from_seq_or_gen(seq);
+	int hist = lru_hist_from_seq(seq);
 	struct lrugen *lrugen = &lruvec->evictable;
 	int nid = lruvec_pgdat(lruvec)->node_id;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
@@ -4652,7 +4644,7 @@ static void lru_gen_seq_show_full(struct seq_file *m, struct lruvec *lruvec,
 				n[1] = READ_ONCE(lrugen->avg_total[type][tier]);
 
 				seq_printf(m, " %10luR %10luT %10lu ", n[0], n[1], n[2]);
-			} else if (seq == min_seq[type] || NR_STAT_GENS > 1) {
+			} else if (seq == min_seq[type] || NR_HIST_GENS > 1) {
 				n[0] = atomic_long_read(&lrugen->refaulted[hist][type][tier]);
 				n[1] = atomic_long_read(&lrugen->evicted[hist][type][tier]);
 				if (tier)
@@ -4667,10 +4659,10 @@ static void lru_gen_seq_show_full(struct seq_file *m, struct lruvec *lruvec,
 
 	seq_puts(m, "                      ");
 	for (i = 0; i < NR_MM_STATS; i++) {
-		if (seq == max_seq && NR_STAT_GENS == 1)
+		if (seq == max_seq && NR_HIST_GENS == 1)
 			seq_printf(m, " %10lu%c", READ_ONCE(mm_list->nodes[nid].stats[hist][i]),
 				   toupper(MM_STAT_CODES[i]));
-		else if (seq != max_seq && NR_STAT_GENS > 1)
+		else if (seq != max_seq && NR_HIST_GENS > 1)
 			seq_printf(m, " %10lu%c", READ_ONCE(mm_list->nodes[nid].stats[hist][i]),
 				   MM_STAT_CODES[i]);
 		else
@@ -4924,11 +4916,15 @@ void lru_gen_init_lruvec(struct lruvec *lruvec)
 	lrugen->enabled[0] = lru_gen_enabled() && lru_gen_nr_swapfiles;
 	lrugen->enabled[1] = lru_gen_enabled();
 
-	for (i = 0; i <= MIN_NR_GENS + 1; i++)
+	for (i = 0; i < MAX_NR_GENS; i++)
 		lrugen->timestamps[i] = jiffies;
 
 	for_each_gen_type_zone(gen, type, zone)
 		INIT_LIST_HEAD(&lrugen->lists[gen][type][zone]);
+}
+
+void lru_gen_exit_lruvec(struct lruvec *lruvec)
+{
 }
 
 static int __init init_lru_gen(void)

@@ -378,7 +378,7 @@ void mark_page_accessed(struct page *page)
 	if (!PageActive(page) && !PageUnevictable(page) &&
 			PageReferenced(page)) {
 		if (lru_gen_enabled()) {
-			page_inc_usage(page);
+			page_inc_refs(page);
 			goto done;
 		}
 

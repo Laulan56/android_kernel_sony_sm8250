@@ -859,9 +859,9 @@ config ARCH_HAS_PTE_SPECIAL
 	bool
 
 
-# the multigenerational lru {
+# the multi-gen LRU {
 config LRU_GEN
-	bool "Multigenerational LRU"
+	bool "Multi-Gen LRU"
 	depends on MMU
 	# the following options may consume too many bits in page flags
 	depends on !MAXSMP && (64BIT || !SPARSEMEM || SPARSEMEM_VMEMMAP)
@@ -878,11 +878,20 @@ config LRU_GEN_ENABLED
 	bool "Turn on by default"
 	depends on LRU_GEN
 	help
-	  The default value of /sys/kernel/mm/lru_gen/enabled is 0. This option
-	  changes it to 1.
+	  The default value of /sys/kernel/mm/lru_gen/enabled is 0x0000 (n).
+	  This option changes it to 0x0007 (y).
 
 	  Warning: the default value is the fast path. See
 	  Documentation/static-keys.txt for details.
+
+config LRU_GEN_WALKS_MMU
+	bool "Enable page table walks"
+	depends on LRU_GEN
+	default y
+	help
+	  This option enables walking page tables during aging to find accessed
+	  pages in batches. Disable it to save per-process and per-lruvec memory
+	  overhead on architectures without hardware accessed bit support.
 
 config LRU_GEN_STATS
 	bool "Full stats for debugging"
@@ -894,28 +903,6 @@ config LRU_GEN_STATS
 	  Warning: do not enable this option unless you plan to use it because
 	  it introduces an additional small per-process and per-memcg and
 	  per-node memory overhead.
-
-config NR_LRU_GENS
-	int "Max number of generations"
-	depends on LRU_GEN
-	range 4 31
-	default 7
-	help
-	  This will use order_base_2(N+1) spare bits from page flags.
-
-	  Warning: do not use numbers larger than necessary because each
-	  generation introduces a small per-node and per-memcg memory overhead.
-
-config TIERS_PER_GEN
-	int "Number of tiers per generation"
-	depends on LRU_GEN
-	range 2 5
-	default 4
-	help
-	  This will use N-2 spare bits from page flags.
-
-	  Larger values generally offer better protection to active pages under
-	  heavy buffered I/O workloads.
 # }
 
 endmenu

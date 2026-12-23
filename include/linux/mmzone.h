@@ -3,6 +3,17 @@
 #define _LINUX_MMZONE_H
 
 #ifndef __ASSEMBLY__
+#ifdef CONFIG_LRU_GEN
+/*
+ * After pages are faulted in, the aging must scan them twice before the
+ * eviction can consider them. The first scan clears the accessed bit set during
+ * initial faults. And the second scan makes sure they haven't been used since
+ * the first scan.
+ */
+#define MIN_NR_GENS		2U
+#define MAX_NR_GENS		4U
+#define MAX_NR_TIERS		4U
+#endif
 #ifndef __GENERATING_BOUNDS_H
 
 #include <linux/spinlock.h>
@@ -250,7 +261,7 @@ struct lruvec;
 struct page_vma_mapped_walk;
 
 #define LRU_GEN_MASK		((BIT(LRU_GEN_WIDTH) - 1) << LRU_GEN_PGOFF)
-#define LRU_USAGE_MASK		((BIT(LRU_USAGE_WIDTH) - 1) << LRU_USAGE_PGOFF)
+#define LRU_REFS_MASK		((BIT(LRU_REFS_WIDTH) - 1) << LRU_REFS_PGOFF)
 
 #ifdef CONFIG_LRU_GEN
 
@@ -261,9 +272,8 @@ struct page_vma_mapped_walk;
  * most MAX_NR_GENS and at least MIN_NR_GENS generations. An offset within the
  * window, AKA gen, indexes an array of per-type and per-zone lists for the
  * corresponding generation. The counter in page->flags stores gen+1 while a
- * page is on one of the multigenerational lru lists. Otherwise, it stores 0.
+ * page is on one of the multi-gen lru lists. Otherwise, it stores 0.
  */
-#define MAX_NR_GENS		((unsigned int)CONFIG_NR_LRU_GENS)
 
 /*
  * Each generation is then divided into multiple tiers. Tiers represent levels
@@ -300,16 +310,22 @@ struct page_vma_mapped_walk;
  * from upper tiers will be moved to the next generation, if their refault rates
  * are higher than that of the base tier.
  */
-#define MAX_NR_TIERS		((unsigned int)CONFIG_TIERS_PER_GEN)
-#define LRU_TIER_FLAGS		(BIT(PG_referenced) | BIT(PG_workingset))
-#define LRU_USAGE_SHIFT		(CONFIG_TIERS_PER_GEN - 1)
+#define LRU_REFS_FLAGS		(BIT(PG_referenced) | BIT(PG_workingset) | LRU_REFS_MASK)
+#define LRU_REFS_SHIFT		(LRU_REFS_WIDTH + 1)
 
 /* Whether to keep historical stats for each generation. */
 #ifdef CONFIG_LRU_GEN_STATS
-#define NR_STAT_GENS		((unsigned int)CONFIG_NR_LRU_GENS)
+#define NR_HIST_GENS		MAX_NR_GENS
 #else
-#define NR_STAT_GENS		1U
+#define NR_HIST_GENS		1U
 #endif
+
+enum {
+	LRU_GEN_CORE,
+	LRU_GEN_MM_WALK,
+	LRU_GEN_NONLEAF_YOUNG,
+	NR_LRU_GEN_CAPS
+};
 
 struct lrugen {
 	/* the aging increments the max generation number */
@@ -323,10 +339,10 @@ struct lrugen {
 	/* the sizes of the multigenerational lru lists in pages */
 	unsigned long sizes[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
 	/* to determine which type and its tiers to evict */
-	atomic_long_t evicted[NR_STAT_GENS][ANON_AND_FILE][MAX_NR_TIERS];
-	atomic_long_t refaulted[NR_STAT_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+	atomic_long_t evicted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
+	atomic_long_t refaulted[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS];
 	/* the base tier won't be activated */
-	unsigned long activated[NR_STAT_GENS][ANON_AND_FILE][MAX_NR_TIERS - 1];
+	unsigned long activated[NR_HIST_GENS][ANON_AND_FILE][MAX_NR_TIERS - 1];
 	/* arithmetic mean weighted by geometric series 1/2, 1/4, ... */
 	unsigned long avg_total[ANON_AND_FILE][MAX_NR_TIERS];
 	unsigned long avg_refaulted[ANON_AND_FILE][MAX_NR_TIERS];
@@ -335,6 +351,7 @@ struct lrugen {
 };
 
 void lru_gen_init_lruvec(struct lruvec *lruvec);
+void lru_gen_exit_lruvec(struct lruvec *lruvec);
 void lru_gen_set_state(bool enable, bool main, bool swap);
 void *lru_gen_eviction(struct page *page);
 void lru_gen_refault(struct page *page, void *shadow);
@@ -343,6 +360,10 @@ void lru_gen_scan_around(struct page_vma_mapped_walk *pvmw);
 #else /* CONFIG_LRU_GEN */
 
 static inline void lru_gen_init_lruvec(struct lruvec *lruvec)
+{
+}
+
+static inline void lru_gen_exit_lruvec(struct lruvec *lruvec)
 {
 }
 

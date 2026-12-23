@@ -24,9 +24,10 @@ int main(void)
 	DEFINE(SPINLOCK_SIZE, sizeof(spinlock_t));
 #ifdef CONFIG_LRU_GEN
 	/* bits needed to represent internal values stored in page->flags */
-	DEFINE(LRU_GEN_WIDTH, order_base_2(CONFIG_NR_LRU_GENS + 1));
+	DEFINE(LRU_GEN_WIDTH, order_base_2(MAX_NR_GENS + 1));
 	/* bits needed to represent normalized values for external uses */
-	DEFINE(LRU_GEN_SHIFT, order_base_2(CONFIG_NR_LRU_GENS));
+	DEFINE(LRU_GEN_SHIFT, order_base_2(MAX_NR_GENS));
+	DEFINE(__LRU_REFS_WIDTH, MAX_NR_TIERS - 2);
 #endif
 	/* End of constants */
 
