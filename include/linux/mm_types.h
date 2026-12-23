@@ -518,7 +518,7 @@ struct mm_struct {
 		/* HMM needs to track a few things per mm */
 		struct hmm *hmm;
 #endif
-#ifdef CONFIG_LRU_GEN
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
 		struct {
 			/* the node of a global or per-memcg mm_struct list */
 			struct list_head list;
@@ -527,11 +527,7 @@ struct mm_struct {
 			struct mem_cgroup *memcg;
 #endif
 			/* whether this mm_struct has been used since the last walk */
-			nodemask_t nodes;
-#ifndef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
-			/* the number of CPUs using this mm_struct */
-			atomic_t nr_cpus;
-#endif
+			unsigned long bitmap;
 		} lrugen;
 #endif
 	} __randomize_layout;
@@ -560,7 +556,7 @@ static inline cpumask_t *mm_cpumask(struct mm_struct *mm)
 	return (struct cpumask *)&mm->cpu_bitmap;
 }
 
-#ifdef CONFIG_LRU_GEN
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
 
 void lru_gen_init_mm(struct mm_struct *mm);
 void lru_gen_add_mm(struct mm_struct *mm);
@@ -572,44 +568,21 @@ void lru_gen_migrate_mm(struct mm_struct *mm);
 #endif
 
 /* Track the usage of each mm_struct so that we can skip inactive ones. */
-static inline void lru_gen_switch_mm(struct mm_struct *old, struct mm_struct *new)
+static inline void lru_gen_use_mm(struct mm_struct *mm)
 {
-	/* exclude init_mm, efi_mm, etc. */
-	if (!core_kernel_data((unsigned long)old)) {
-		VM_BUG_ON(old == &init_mm);
+	/*
+	 * Set all bits lazily when switching to this mm_struct so page table
+	 * walks can skip inactive address spaces without atomic RMWs on every
+	 * context switch.
+	 */
+	if (!mm || core_kernel_data((unsigned long)mm))
+		return;
 
-		nodes_setall(old->lrugen.nodes);
-#ifndef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
-		atomic_dec(&old->lrugen.nr_cpus);
-		VM_BUG_ON_MM(atomic_read(&old->lrugen.nr_cpus) < 0, old);
-#endif
-	} else
-		VM_BUG_ON_MM(READ_ONCE(old->lrugen.list.prev) ||
-			     READ_ONCE(old->lrugen.list.next), old);
-
-	if (!core_kernel_data((unsigned long)new)) {
-		VM_BUG_ON(new == &init_mm);
-
-#ifndef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
-		atomic_inc(&new->lrugen.nr_cpus);
-		VM_BUG_ON_MM(atomic_read(&new->lrugen.nr_cpus) < 0, new);
-#endif
-	} else
-		VM_BUG_ON_MM(READ_ONCE(new->lrugen.list.prev) ||
-			     READ_ONCE(new->lrugen.list.next), new);
+	if (READ_ONCE(mm->lrugen.bitmap) != -1UL)
+		WRITE_ONCE(mm->lrugen.bitmap, -1UL);
 }
 
-/* Return whether this mm_struct is being used on any CPUs. */
-static inline bool lru_gen_mm_is_active(struct mm_struct *mm)
-{
-#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
-	return !cpumask_empty(mm_cpumask(mm));
-#else
-	return atomic_read(&mm->lrugen.nr_cpus);
-#endif
-}
-
-#else /* CONFIG_LRU_GEN */
+#else /* !CONFIG_LRU_GEN_WALKS_MMU */
 
 static inline void lru_gen_init_mm(struct mm_struct *mm)
 {
@@ -638,16 +611,11 @@ static inline void lru_gen_migrate_mm(struct mm_struct *mm)
 }
 #endif
 
-static inline void lru_gen_switch_mm(struct mm_struct *old, struct mm_struct *new)
+static inline void lru_gen_use_mm(struct mm_struct *mm)
 {
 }
 
-static inline bool lru_gen_mm_is_active(struct mm_struct *mm)
-{
-	return false;
-}
-
-#endif /* CONFIG_LRU_GEN */
+#endif /* CONFIG_LRU_GEN_WALKS_MMU */
 
 struct mmu_gather;
 extern void tlb_gather_mmu(struct mmu_gather *tlb, struct mm_struct *mm,

@@ -5451,7 +5451,7 @@ static void mem_cgroup_move_task(void)
 }
 #endif
 
-#ifdef CONFIG_LRU_GEN
+#ifdef CONFIG_LRU_GEN_WALKS_MMU
 static void mem_cgroup_attach(struct cgroup_taskset *tset)
 {
 	struct cgroup_subsys_state *css;

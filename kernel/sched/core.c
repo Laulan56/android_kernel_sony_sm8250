@@ -3657,7 +3657,7 @@ context_switch(struct rq *rq, struct task_struct *prev,
 		enter_lazy_tlb(oldmm, next);
 	} else {
 		switch_mm_irqs_off(oldmm, mm, next);
-		lru_gen_switch_mm(oldmm, mm);
+		lru_gen_use_mm(mm);
 	}
 
 	if (!prev->mm) {
@@ -6556,7 +6556,6 @@ void idle_task_exit(void)
 
 	if (mm != &init_mm) {
 		switch_mm(mm, &init_mm, current);
-		lru_gen_switch_mm(mm, &init_mm);
 		finish_arch_post_lock_switch();
 	}
 
