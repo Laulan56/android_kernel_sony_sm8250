@@ -256,45 +256,68 @@ void *lru_gen_eviction(struct page *page)
 	return pack_shadow(mem_cgroup_id(memcg), pgdat, token);
 }
 
+static bool lru_gen_test_recent(void *shadow, bool file,
+				struct lruvec **lruvecp, unsigned long *tokenp)
+{
+	int memcg_id;
+	unsigned long max_seq;
+	unsigned long token;
+	unsigned long eviction_seq;
+	unsigned long delta;
+	struct mem_cgroup *memcg;
+	struct pglist_data *pgdat;
+	struct lruvec *lruvec;
+
+	token = unpack_shadow(shadow, &memcg_id, &pgdat);
+
+	memcg = mem_cgroup_from_id(memcg_id);
+	if (!mem_cgroup_disabled() && !memcg)
+		return false;
+
+	lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	max_seq = READ_ONCE(lruvec->evictable.max_seq);
+	eviction_seq = token >> LRU_REFS_SHIFT;
+	delta = (max_seq - eviction_seq) & (EVICTION_MASK >> LRU_REFS_SHIFT);
+
+	*lruvecp = lruvec;
+	*tokenp = token;
+
+	return delta <= MAX_NR_GENS;
+}
+
 /* Account a refaulted page based on the token stored in its shadow entry. */
 void lru_gen_refault(struct page *page, void *shadow)
 {
 	int hist, tier, refs;
-	int memcg_id;
+	int delta;
+	bool recent;
 	unsigned long token;
 	unsigned long min_seq;
-	struct lruvec *lruvec;
+	struct lruvec *lruvec = NULL;
 	struct lrugen *lrugen;
-	struct pglist_data *pgdat;
-	struct mem_cgroup *memcg;
 	int type = page_is_file_cache(page);
 
-	token = unpack_shadow(shadow, &memcg_id, &pgdat);
-	if (page_pgdat(page) != pgdat)
-		return;
-
 	rcu_read_lock();
-	memcg = mem_cgroup_from_id(memcg_id);
-	if (!mem_cgroup_disabled() && !memcg)
+
+	recent = lru_gen_test_recent(shadow, type, &lruvec, &token);
+	if (!recent || !lruvec || page_pgdat(page) != lruvec_pgdat(lruvec))
 		goto unlock;
 
-	refs = token & (BIT(LRU_REFS_SHIFT) - 1);
-	token >>= LRU_REFS_SHIFT;
-
-	lruvec = mem_cgroup_lruvec(pgdat, memcg);
+	refs = min_t(int, token & (BIT(LRU_REFS_SHIFT) - 1), BIT(LRU_REFS_WIDTH));
+	delta = hpage_nr_pages(page);
 	lrugen = &lruvec->evictable;
 	min_seq = READ_ONCE(lrugen->min_seq[type]);
-	if (token != (min_seq & (EVICTION_MASK >> LRU_REFS_SHIFT)))
-		goto unlock;
 
 	page_set_refs(page, refs);
 
 	hist = lru_hist_from_seq(min_seq);
 	tier = lru_tier_from_refs(refs);
-	atomic_long_add(hpage_nr_pages(page), &lrugen->refaulted[hist][type][tier]);
-	inc_lruvec_state(lruvec, WORKINGSET_REFAULT);
-	if (tier)
-		inc_lruvec_state(lruvec, WORKINGSET_RESTORE);
+	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
+	mod_lruvec_state(lruvec, WORKINGSET_REFAULT, delta);
+	if (tier) {
+		mod_lruvec_state(lruvec, WORKINGSET_ACTIVATE, delta);
+		mod_lruvec_state(lruvec, WORKINGSET_RESTORE, delta);
+	}
 unlock:
 	rcu_read_unlock();
 }

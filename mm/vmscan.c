@@ -2558,6 +2558,28 @@ out:
 /* Bloom filter parameters: 2^15 bits = 4KB per filter, 2 hash functions */
 #define BLOOM_FILTER_SHIFT	15
 
+#define LRU_GEN_CAPS_ALL						\
+	(IS_ENABLED(CONFIG_LRU_GEN_WALKS_MMU) ?				\
+	 (BIT(LRU_GEN_CORE) | BIT(LRU_GEN_MM_WALK) |			\
+	  BIT(LRU_GEN_NONLEAF_YOUNG)) :					\
+	 BIT(LRU_GEN_CORE))
+
+static unsigned long lru_gen_caps __read_mostly =
+	IS_ENABLED(CONFIG_LRU_GEN_ENABLED) ? LRU_GEN_CAPS_ALL : 0;
+static atomic_t lru_gen_switching;
+static unsigned long lru_gen_min_ttl __read_mostly;
+
+static inline bool get_cap(int cap)
+{
+	return READ_ONCE(lru_gen_caps) & BIT(cap);
+}
+
+static inline bool should_clear_pmd_young(void)
+{
+	return IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG) &&
+	       get_cap(LRU_GEN_NONLEAF_YOUNG);
+}
+
 /******************************************************************************
  *                          shorthand helpers
  ******************************************************************************/
@@ -3383,13 +3405,14 @@ restart:
 		args->mm_stats[MM_NONLEAF_TOTAL]++;
 
 		if (!args->force_scan) {
-			if (IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
+			if (should_clear_pmd_young()) {
 				if (!pmd_young(val))
 					continue;
-			} else if (!test_bloom_filter(args->lruvec,
+			} else if (!IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG) &&
+				   !test_bloom_filter(args->lruvec,
 						      args->max_seq - 1, pmd + i)) {
 				continue;
-			} else {
+			} else if (!IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
 				args->mm_stats[MM_NONLEAF_FOUND]++;
 			}
 		}
@@ -3400,7 +3423,7 @@ restart:
 			args->mm_stats[MM_NONLEAF_ADDED]++;
 		}
 
-		if (IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG) && !remote) {
+		if (should_clear_pmd_young() && !remote) {
 #ifdef CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG
 			spinlock_t *ptl = pmd_lock(walk->mm, pmd + i);
 
@@ -3685,8 +3708,9 @@ unlock:
 
 /* Main function used by the foreground, the background and the user-triggered aging. */
 #ifdef CONFIG_LRU_GEN_WALKS_MMU
-static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
-			 struct scan_control *sc, int swappiness, bool force_scan)
+static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
+			       struct scan_control *sc, int swappiness,
+			       bool force_scan)
 {
 	bool last;
 	struct mm_struct *mm = NULL;
@@ -3708,6 +3732,12 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 	};
 
 	VM_BUG_ON(max_seq > READ_ONCE(lrugen->max_seq));
+
+	if (!arch_has_hw_pte_young() || !get_cap(LRU_GEN_MM_WALK)) {
+		inc_max_seq(lruvec, max_seq);
+		wakeup_flusher_threads(WB_REASON_VMSCAN);
+		return true;
+	}
 
 	if (!IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG)) {
 		ensure_bloom_filter(lruvec, max_seq);
@@ -3745,8 +3775,9 @@ static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
 
 #else /* !CONFIG_LRU_GEN_WALKS_MMU */
 
-static bool walk_mm_list(struct lruvec *lruvec, unsigned long max_seq,
-			 struct scan_control *sc, int swappiness, bool force_scan)
+static bool try_to_inc_max_seq(struct lruvec *lruvec, unsigned long max_seq,
+			       struct scan_control *sc, int swappiness,
+			       bool force_scan)
 {
 	inc_max_seq(lruvec, max_seq);
 	wakeup_flusher_threads(WB_REASON_VMSCAN);
@@ -3780,7 +3811,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	lockdep_assert_held(pvmw->ptl);
 	VM_BUG_ON_PAGE(PageTail(pvmw->page), pvmw->page);
 
-	if (!pvmw->pte)
+	if (!pvmw->pte || atomic_read(&lru_gen_switching))
 		return;
 
 	if (is_vm_hugetlb_page(vma) || (vma->vm_flags & (VM_LOCKED | VM_SPECIAL)))
@@ -3855,7 +3886,8 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	}
 
 #ifdef CONFIG_LRU_GEN_WALKS_MMU
-	if (young && pvmw->pmd && !IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG))
+	if (young && pvmw->pmd && get_cap(LRU_GEN_MM_WALK) &&
+	    !IS_ENABLED(CONFIG_HAVE_ARCH_PARENT_PMD_YOUNG))
 		update_bloom_filter(lruvec, max_seq, pvmw->pmd);
 #endif
 
@@ -4215,59 +4247,118 @@ static int get_swappiness(struct lruvec *lruvec)
 	return swappiness;
 }
 
+static bool lru_gen_is_protected(struct lruvec *lruvec, int swappiness)
+{
+	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
+	unsigned long birth;
+	unsigned long min_seq;
+
+	if (!min_ttl)
+		return false;
+
+	min_seq = min(READ_ONCE(lruvec->evictable.min_seq[!swappiness]),
+		      READ_ONCE(lruvec->evictable.min_seq[1]));
+	birth = READ_ONCE(lruvec->evictable.timestamps[lru_gen_from_seq(min_seq)]);
+
+	return time_is_after_jiffies(birth + min_ttl);
+}
+
+static bool should_run_aging(struct lruvec *lruvec, unsigned long max_seq,
+			     unsigned long *min_seq, struct scan_control *sc,
+			     bool can_swap, unsigned long *nr_to_scan)
+{
+	int gen, type, zone;
+	long old = 0;
+	long young = 0;
+	long total;
+	struct lrugen *lrugen = &lruvec->evictable;
+
+	for (type = !can_swap; type < ANON_AND_FILE; type++) {
+		unsigned long seq;
+
+		for (seq = min_seq[type]; seq <= max_seq; seq++) {
+			long size = 0;
+
+			gen = lru_gen_from_seq(seq);
+			for (zone = 0; zone <= sc->reclaim_idx; zone++)
+				size += READ_ONCE(lrugen->sizes[gen][type][zone]);
+
+			if (seq == max_seq)
+				young += size;
+			else
+				old += size;
+		}
+	}
+
+	total = max(old + young, 0L);
+	*nr_to_scan = total;
+
+	/*
+	 * Must run aging if there are no generations old enough to evict.
+	 */
+	if (get_hi_wmark(max_seq, min_seq, can_swap) <= MIN_NR_GENS)
+		return true;
+
+	/*
+	 * Background aging keeps enough evictable generations ready so direct
+	 * reclaim rarely needs to walk page tables.
+	 */
+	if (current_is_kswapd() &&
+	    (get_lo_wmark(max_seq, min_seq, can_swap) <= MIN_NR_GENS ||
+	     max(young, 0L) * MIN_NR_GENS > max(old, 0L)))
+		return true;
+
+	return false;
+}
+
 static long get_nr_to_scan(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
 			   unsigned long *eligible)
 {
-	int gen, type, zone;
-	long nr_to_scan = 0;
-	struct lrugen *lrugen = &lruvec->evictable;
+	long nr_to_scan;
+	bool need_aging;
 	DEFINE_MAX_SEQ();
 	DEFINE_MIN_SEQ();
 
 	lru_add_drain();
 
-	for (type = !swappiness; type < ANON_AND_FILE; type++) {
-		unsigned long seq;
+	need_aging = should_run_aging(lruvec, max_seq, min_seq, sc,
+				      swappiness > 0, eligible);
+	nr_to_scan = round_up(*eligible >> sc->priority, SWAP_CLUSTER_MAX);
 
-		for (seq = min_seq[type]; seq <= max_seq; seq++) {
-			gen = lru_gen_from_seq(seq);
-
-			for (zone = 0; zone <= sc->reclaim_idx; zone++)
-				nr_to_scan += READ_ONCE(lrugen->sizes[gen][type][zone]);
-		}
-	}
-
-	*eligible = nr_to_scan = max(nr_to_scan, 0L);
-	nr_to_scan = round_up(nr_to_scan >> sc->priority, SWAP_CLUSTER_MAX);
-
-	if (get_hi_wmark(max_seq, min_seq, swappiness) > MIN_NR_GENS)
+	if (!need_aging)
 		return nr_to_scan;
 
-	if (!arch_has_hw_pte_young()) {
+	if (!arch_has_hw_pte_young() || !get_cap(LRU_GEN_MM_WALK)) {
 		inc_max_seq(lruvec, max_seq);
 		return nr_to_scan;
 	}
 
-	/* kswapd uses lru_gen_age_node() */
+	/* kswapd runs background aging via lru_gen_age_node() */
 	if (current_is_kswapd())
 		return 0;
 
-	return walk_mm_list(lruvec, max_seq, sc, swappiness, false) ? nr_to_scan : 0;
+	return try_to_inc_max_seq(lruvec, max_seq, sc, swappiness, false) ? nr_to_scan : 0;
 }
 
 static unsigned long lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	struct blk_plug plug;
-	unsigned long eligible;
+	unsigned long eligible = 0;
 	long scanned = 0;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 	enum mem_cgroup_protection prot = mem_cgroup_protected(sc->target_mem_cgroup, memcg);
+
+	if (prot == MEMCG_PROT_MIN || (prot == MEMCG_PROT_LOW && !sc->memcg_low_reclaim))
+		return 0;
 
 	blk_start_plug(&plug);
 
 	while (true) {
 		long nr_to_scan;
 		int swappiness = sc->may_swap ? get_swappiness(lruvec) : 0;
+
+		if (lru_gen_is_protected(lruvec, swappiness))
+			break;
 
 		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &eligible) - scanned;
 		if (nr_to_scan < (long)SWAP_CLUSTER_MAX)
@@ -4279,9 +4370,6 @@ static unsigned long lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_co
 			break;
 
 		scanned -= nr_to_scan;
-
-		if (prot == MEMCG_PROT_MIN || (prot == MEMCG_PROT_LOW && !sc->memcg_low_reclaim))
-			break;
 
 		cond_resched();
 	}
@@ -4295,41 +4383,23 @@ static unsigned long lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_co
  *                          the background aging
  ******************************************************************************/
 
-static int lru_gen_spread = MIN_NR_GENS;
-
-static void try_walk_mm_list(struct lruvec *lruvec, struct scan_control *sc)
+static void age_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
-	int gen, type, zone;
-	long old_and_young[2] = {};
-	int spread = READ_ONCE(lru_gen_spread);
+	unsigned long eligible;
 	int swappiness = get_swappiness(lruvec);
-	struct lrugen *lrugen = &lruvec->evictable;
+	struct scan_control age_sc = *sc;
 	DEFINE_MAX_SEQ();
 	DEFINE_MIN_SEQ();
 
+	age_sc.reclaim_idx = MAX_NR_ZONES - 1;
+
 	lru_add_drain();
 
-	for (type = !swappiness; type < ANON_AND_FILE; type++) {
-		unsigned long seq;
-
-		for (seq = min_seq[type]; seq <= max_seq; seq++) {
-			gen = lru_gen_from_seq(seq);
-
-			for (zone = 0; zone < MAX_NR_ZONES; zone++)
-				old_and_young[seq == max_seq] +=
-					READ_ONCE(lrugen->sizes[gen][type][zone]);
-		}
-	}
-
-	old_and_young[0] = max(old_and_young[0], 0L);
-	old_and_young[1] = max(old_and_young[1], 0L);
-
-	/* try to spread pages out across spread+1 generations */
-	if (old_and_young[0] >= old_and_young[1] * spread &&
-	    get_lo_wmark(max_seq, min_seq, swappiness) > max(spread, (int)MIN_NR_GENS))
+	if (!should_run_aging(lruvec, max_seq, min_seq, &age_sc,
+			      swappiness > 0, &eligible))
 		return;
 
-	walk_mm_list(lruvec, max_seq, sc, swappiness, false);
+	try_to_inc_max_seq(lruvec, max_seq, &age_sc, swappiness, false);
 }
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
@@ -4338,7 +4408,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 
 	VM_BUG_ON(!current_is_kswapd());
 
-	if (!arch_has_hw_pte_young())
+	if (!arch_has_hw_pte_young() || !get_cap(LRU_GEN_MM_WALK))
 		return;
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
@@ -4348,7 +4418,7 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 								       memcg);
 
 		if (prot != MEMCG_PROT_MIN && (prot != MEMCG_PROT_LOW || sc->memcg_low_reclaim))
-			try_walk_mm_list(lruvec, sc);
+			age_lruvec(lruvec, sc);
 
 		cond_resched();
 	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
@@ -4485,10 +4555,16 @@ void lru_gen_set_state(bool enable, bool main, bool swap)
 		goto unlock;
 
 	if (main) {
-		if (enable)
+		unsigned long caps = READ_ONCE(lru_gen_caps);
+
+		atomic_inc(&lru_gen_switching);
+		if (enable) {
+			WRITE_ONCE(lru_gen_caps, caps | BIT(LRU_GEN_CORE));
 			static_branch_enable(&lru_gen_static_key);
-		else
+		} else {
+			WRITE_ONCE(lru_gen_caps, caps & ~BIT(LRU_GEN_CORE));
 			static_branch_disable(&lru_gen_static_key);
+		}
 	}
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
@@ -4520,6 +4596,9 @@ void lru_gen_set_state(bool enable, bool main, bool swap)
 
 		cond_resched();
 	} while ((memcg = mem_cgroup_iter(NULL, memcg, NULL)));
+
+	if (main)
+		atomic_dec(&lru_gen_switching);
 unlock:
 	cgroup_unlock();
 	mutex_unlock(&lru_gen_state_mutex);
@@ -4561,44 +4640,59 @@ static int __meminit __maybe_unused lru_gen_online_mem(struct notifier_block *se
  *                          sysfs interface
  ******************************************************************************/
 
-static ssize_t show_lru_gen_spread(struct kobject *kobj, struct kobj_attribute *attr,
-				   char *buf)
+static ssize_t show_lru_gen_min_ttl(struct kobject *kobj,
+				    struct kobj_attribute *attr, char *buf)
 {
-	return sprintf(buf, "%d\n", READ_ONCE(lru_gen_spread));
+	return sprintf(buf, "%u\n", jiffies_to_msecs(READ_ONCE(lru_gen_min_ttl)));
 }
 
-static ssize_t store_lru_gen_spread(struct kobject *kobj, struct kobj_attribute *attr,
-				    const char *buf, size_t len)
+static ssize_t store_lru_gen_min_ttl(struct kobject *kobj,
+				     struct kobj_attribute *attr,
+				     const char *buf, size_t len)
 {
-	int spread;
+	unsigned int msecs;
 
-	if (kstrtoint(buf, 10, &spread) || spread >= MAX_NR_GENS)
+	if (kstrtouint(buf, 0, &msecs))
 		return -EINVAL;
 
-	WRITE_ONCE(lru_gen_spread, spread);
+	WRITE_ONCE(lru_gen_min_ttl, msecs_to_jiffies(msecs));
 
 	return len;
 }
 
-static struct kobj_attribute lru_gen_spread_attr = __ATTR(
-	spread, 0644, show_lru_gen_spread, store_lru_gen_spread
+static struct kobj_attribute lru_gen_min_ttl_attr = __ATTR(
+	min_ttl_ms, 0644, show_lru_gen_min_ttl, store_lru_gen_min_ttl
 );
 
 static ssize_t show_lru_gen_enabled(struct kobject *kobj, struct kobj_attribute *attr,
 				    char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%d\n", lru_gen_enabled());
+	return snprintf(buf, PAGE_SIZE, "0x%04lx\n", READ_ONCE(lru_gen_caps));
 }
 
 static ssize_t store_lru_gen_enabled(struct kobject *kobj, struct kobj_attribute *attr,
 				     const char *buf, size_t len)
 {
-	int enable;
+	int i;
+	unsigned long caps;
 
-	if (kstrtoint(buf, 10, &enable))
+	if (tolower(*buf) == 'n')
+		caps = 0;
+	else if (tolower(*buf) == 'y')
+		caps = LRU_GEN_CAPS_ALL;
+	else if (kstrtoul(buf, 0, &caps) || (caps & ~LRU_GEN_CAPS_ALL))
 		return -EINVAL;
 
-	lru_gen_set_state(enable, true, false);
+	for (i = 1; i < NR_LRU_GEN_CAPS; i++) {
+		if (!(LRU_GEN_CAPS_ALL & BIT(i)))
+			continue;
+		if (caps & BIT(i))
+			WRITE_ONCE(lru_gen_caps, READ_ONCE(lru_gen_caps) | BIT(i));
+		else
+			WRITE_ONCE(lru_gen_caps, READ_ONCE(lru_gen_caps) & ~BIT(i));
+	}
+
+	lru_gen_set_state(caps & BIT(LRU_GEN_CORE), true, false);
 
 	return len;
 }
@@ -4608,7 +4702,7 @@ static struct kobj_attribute lru_gen_enabled_attr = __ATTR(
 );
 
 static struct attribute *lru_gen_attrs[] = {
-	&lru_gen_spread_attr.attr,
+	&lru_gen_min_ttl_attr.attr,
 	&lru_gen_enabled_attr.attr,
 	NULL
 };
@@ -4786,7 +4880,8 @@ static const struct seq_operations lru_gen_seq_ops = {
 	.show = lru_gen_seq_show,
 };
 
-static int advance_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness)
+static int advance_max_seq(struct lruvec *lruvec, unsigned long seq, int swappiness,
+			   bool force_scan)
 {
 	struct scan_control sc = {
 		.target_mem_cgroup = lruvec_memcg(lruvec),
@@ -4794,7 +4889,7 @@ static int advance_max_seq(struct lruvec *lruvec, unsigned long seq, int swappin
 	DEFINE_MAX_SEQ();
 
 	if (seq == max_seq)
-		walk_mm_list(lruvec, max_seq, &sc, swappiness, false);
+		try_to_inc_max_seq(lruvec, max_seq, &sc, swappiness, force_scan);
 
 	return seq > max_seq ? -EINVAL : 0;
 }
@@ -4839,7 +4934,7 @@ static int advance_min_seq(struct lruvec *lruvec, unsigned long seq, int swappin
 }
 
 static int advance_seq(char cmd, int memcg_id, int nid, unsigned long seq,
-		       int swappiness, unsigned long nr_to_reclaim)
+		       int swappiness, unsigned long opt)
 {
 	struct lruvec *lruvec;
 	int err = -EINVAL;
@@ -4872,10 +4967,10 @@ static int advance_seq(char cmd, int memcg_id, int nid, unsigned long seq,
 
 	switch (cmd) {
 	case '+':
-		err = advance_max_seq(lruvec, seq, swappiness);
+		err = advance_max_seq(lruvec, seq, swappiness, opt != -1UL && opt);
 		break;
 	case '-':
-		err = advance_min_seq(lruvec, seq, swappiness, nr_to_reclaim);
+		err = advance_min_seq(lruvec, seq, swappiness, opt);
 		break;
 	}
 done:
